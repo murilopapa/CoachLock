@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use coachlock_core::analysis::{self, Report};
 use coachlock_core::assets::{self, Catalog, ItemStat};
+use coachlock_core::farm::{self, FarmReport, MatchFarm};
 use coachlock_core::llm::{self, Provider};
 use coachlock_core::locate::{self, DemoFile};
 use coachlock_core::review::{self, Review};
@@ -78,6 +79,8 @@ struct AppState {
     preloading: AtomicBool,
     catalog: Mutex<Option<Arc<Catalog>>>,
     item_stats: Mutex<HashMap<i64, Arc<Vec<ItemStat>>>>,
+    /// Match metadata from deadlock-api.com, by match id.
+    farms: Mutex<HashMap<u64, Arc<MatchFarm>>>,
 }
 
 #[derive(Serialize)]
@@ -427,14 +430,65 @@ async fn item_stats(app: AppHandle, hero_id: i64) -> CmdResult<Arc<Vec<ItemStat>
     hero_item_stats(&app, hero_id).await
 }
 
-/// The coaching prompt, with item data and win rates when available.
-async fn coaching_prompt(app: &AppHandle, m: &Match, report: &Report) -> String {
+/// Match id of a replay. Replay files are named after it.
+fn match_id(m: &Match, path: &Path) -> Option<u64> {
+    m.match_id
+        .or_else(|| path.file_stem()?.to_str()?.parse().ok())
+}
+
+/// Farm metadata for a match, cached on disk once fetched (it never changes).
+/// `Ok(None)` when deadlock-api.com does not have the match yet.
+async fn match_farm(app: &AppHandle, match_id: u64) -> CmdResult<Option<Arc<MatchFarm>>> {
+    let state = app.state::<AppState>();
+    if let Some(f) = state.farms.lock().unwrap().get(&match_id).cloned() {
+        return Ok(Some(f));
+    }
+    let file = cache_root(app)?.join(format!("farm-{match_id}.json"));
+    let farm = match fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+        Some(f) => f,
+        None => {
+            let Some(f) = farm::fetch(match_id).await.map_err(|e| e.to_string())? else {
+                return Ok(None);
+            };
+            if let Ok(json) = serde_json::to_vec(&f) {
+                let _ = fs::write(&file, json);
+            }
+            f
+        }
+    };
+    let farm = Arc::new(farm);
+    state.farms.lock().unwrap().insert(match_id, farm.clone());
+    Ok(Some(farm))
+}
+
+async fn farm_report(app: &AppHandle, m: &Match, path: &Path, slot: i32) -> CmdResult<Option<FarmReport>> {
+    let Some(id) = match_id(m, path) else {
+        return Ok(None);
+    };
+    Ok(match_farm(app, id).await?.and_then(|f| farm::report(m, slot, &f)))
+}
+
+#[tauri::command]
+async fn farm(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: PathBuf,
+    slot: i32,
+) -> CmdResult<Option<FarmReport>> {
+    let m = cached_match(&state, &path)?;
+    farm_report(&app, &m, &path, slot).await
+}
+
+/// The coaching prompt, with item data, win rates and farm when available.
+async fn coaching_prompt(app: &AppHandle, m: &Match, path: &Path, report: &Report) -> String {
     let catalog = catalog(app).await.ok();
     let hero_id = m.player(report.slot).map_or(0, |p| p.hero_id);
     let stats = hero_item_stats(app, hero_id).await.ok();
+    let farm = farm_report(app, m, path, report.slot).await.ok().flatten();
     let extras = prompt::Extras {
         catalog: catalog.as_deref(),
         item_stats: stats.as_deref().map_or(&[], Vec::as_slice),
+        farm: farm.as_ref(),
     };
     prompt::build(m, report, extras)
 }
@@ -496,7 +550,7 @@ async fn coach(
         });
     }
 
-    let user = coaching_prompt(&app, &m, &report).await;
+    let user = coaching_prompt(&app, &m, &path, &report).await;
     let text = llm::complete_json(provider, &key, &model, prompt::SYSTEM, &user)
         .await
         .map_err(|e| e.to_string())?;
@@ -519,7 +573,7 @@ async fn prompt_preview(
 ) -> CmdResult<String> {
     let m = cached_match(&state, &path)?;
     let report = analysis::analyze(&m, slot).ok_or("jogador não encontrado na partida")?;
-    let user = coaching_prompt(&app, &m, &report).await;
+    let user = coaching_prompt(&app, &m, &path, &report).await;
     Ok(format!("{}\n\n---\n\n{user}", prompt::SYSTEM))
 }
 
@@ -649,6 +703,7 @@ fn main() {
             analyze,
             get_catalog,
             item_stats,
+            farm,
             coach,
             prompt_preview,
             debug_autoload,

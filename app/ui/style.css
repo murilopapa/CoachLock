@@ -205,6 +205,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .bar i { display: block; height: 100%; background: var(--amber); border-radius: 99px; }
 .bar i.ultimate { background: var(--ult); }
 .bar i.item { background: var(--sapphire); }
+.bar i.jungle { background: var(--good); }
 
 /* ---------- Icons ---------- */
 :root { --weapon: #d98a3a; --vitality: #6cbf4a; --spirit: #a777e3; }

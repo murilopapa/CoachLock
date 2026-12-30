@@ -337,6 +337,11 @@ async function selectPlayer(slot) {
   renderMatch();
   show("#match");
   const me = cur.match.players.find((p) => p.slot === slot);
+  invoke("farm", { path: cur.path, slot })
+    .catch((e) => ({ error: String(e) }))
+    .then((f) => {
+      if (state.current === cur && cur.slot === slot) $("#farm-card").innerHTML = farmHtml(f);
+    });
   const stats = await heroItemStats(me.hero_id);
   if (state.current === cur && cur.slot === slot) $("#build-card").innerHTML = buildHtml(me, stats);
 }
@@ -379,6 +384,8 @@ function renderMatch() {
     </div>
 
     <div class="card"><h3>Comparação</h3>${tilesHtml(r.compare, m)}</div>
+
+    <div class="card" id="farm-card"><h3>Farm: wave e jungle</h3><p class="muted"><span class="spinner"></span> Buscando os dados de farm na deadlock-api.com…</p></div>
 
     <div class="grid two">
       <div class="card chart"><h3>Souls ao longo da partida</h3>${netWorthChart(m, me, r)}</div>
@@ -507,6 +514,42 @@ function findingsHtml(findings, empty) {
         <div class="fd moment-body">${esc(f.detail)}</div></li>`
     )
     .join("")}</ul>`;
+}
+
+/// Wave and jungle farm from the deadlock-api.com match metadata.
+function farmHtml(f) {
+  const head = `<h3>Farm: wave e jungle</h3>`;
+  if (f?.error) return `${head}<p class="coach-error">Não deu pra buscar os dados de farm: ${esc(f.error)}</p>`;
+  if (!f) {
+    return `${head}<p class="muted">A deadlock-api.com ainda não tem essa partida. Os dados de troopers, orbs e jungle não vêm no replay; tente de novo mais tarde.</p>`;
+  }
+  const e = f.end;
+  const pct = (v) => `${Math.round(v * 100)}%`;
+  // Within 2 points of the lobby counts as average, not better or worse.
+  const vs = (mine, lobby) => (Math.abs(mine - lobby) < 0.02 ? null : mine > lobby);
+  const maxPhase = Math.max(1, ...f.jungle.map((p) => p.souls));
+  const phases = f.jungle
+    .map(
+      (p) => `<div class="bar-row"><span class="bar-name">${esc(p.label)} <em class="muted">${p.kills} neutros</em></span>
+        <span class="bar"><i class="jungle" style="width:${(p.souls / maxPhase) * 100}%"></i></span><b>${fmtNum(p.souls)}</b></div>`
+    )
+    .join("");
+  const good = f.findings.filter((x) => x.severity === "good");
+  const bad = f.findings.filter((x) => x.severity !== "good");
+  return `${head}
+    <div class="tiles">
+      ${tile("Troopers da wave", `${e.creep_kills}/${e.possible_creeps}`, `${pct(f.creep_pct)} dos possíveis · média ${pct(f.lobby_creep_pct)}`, vs(f.creep_pct, f.lobby_creep_pct))}
+      ${tile("Almas confirmando orbs", fmtNum(e.gold_lane_creep_orbs), `${Math.round(f.orb_ratio * 100)} a cada 100 de abate · média ${Math.round(f.lobby_orb_ratio * 100)}`, vs(f.orb_ratio, f.lobby_orb_ratio))}
+      ${tile("Denies", `${e.denies} <span class="muted tiny">vs ${f.lane_opp_denies}</span>`, "seus · dos oponentes de lane", e.denies >= f.lane_opp_denies)}
+      ${tile("Jungle", fmtNum(e.gold_neutral_creep), `${e.neutral_kills} neutros · #${f.neutral_rank} de ${f.players} · média ${fmtNum(f.lobby_neutral_souls)}`, e.gold_neutral_creep >= f.lobby_neutral_souls)}
+    </div>
+    <h4>Jungle por fase</h4>
+    <div class="bars">${phases}</div>
+    ${f.at_10 ? `<p class="muted tiny">Aos 10:00: ${f.at_10.creep_kills}/${f.at_10.possible_creeps} troopers, ${f.at_10.neutral_kills} neutros, ${f.at_10.denies} denies.</p>` : ""}
+    ${bad.length || good.length ? `<div class="grid two">
+      <div>${findingsHtml(bad, "Nada fora do normal no farm.")}</div>
+      <div>${findingsHtml(good, "Nada se destacou no farm.")}</div></div>` : ""}
+    <p class="muted tiny">Fonte: deadlock-api.com (o replay não traz esses números).</p>`;
 }
 
 function tile(label, value, cmp, better) {

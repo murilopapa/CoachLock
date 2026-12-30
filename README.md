@@ -25,6 +25,10 @@ The UI is in Brazilian Portuguese.
   - souls over time against lane opponents and the lobby average
   - minimap with your path, kills and deaths
   - final builds of all twelve players, with item win rates for your hero
+  - farm on the wave and in the jungle: troopers taken out of the possible ones, souls
+    from confirming soul orbs, denies (yours and your lane opponents'), and neutral
+    camp souls per phase. Replays do not carry these numbers, so they come from the
+    match metadata on deadlock-api.com.
 - Deterministic checks split into "Pra melhorar" (to improve) and "Mandou bem" (did
   well). Examples: dying alone, dying with the ult ready, banking souls, multi-kills, ults
   that turned into kills.
@@ -115,8 +119,9 @@ review is about 13k input tokens.
 - The AI review sends the match summary to the provider you picked. The summary includes
   player names, heroes, stats and builds. Use **Ver dados enviados** to see the exact
   text before you send it.
-- Hero, item and map data and item win rates come from the community
-  [deadlock-api.com](https://deadlock-api.com). These requests send no personal data.
+- Hero, item and map data, item win rates and match farm data come from the community
+  [deadlock-api.com](https://deadlock-api.com). These requests send only public ids
+  (hero id, match id), no personal data.
 - Parsed matches and reviews are cached in the app cache folder
   (`%LOCALAPPDATA%\dev.coachlock.app` on Windows).
 
@@ -129,6 +134,7 @@ crates/core/        replay parsing, analysis and prompt (library: coachlock-core
   src/analysis.rs   deterministic findings (good and bad)
   src/prompt.rs     LLM system prompt and match summary
   src/review.rs     typed AI review (JSON) with game times
+  src/farm.rs       wave and jungle farm from the deadlock-api.com match metadata
   src/llm.rs        Anthropic, OpenAI and Gemini clients, model listing
   src/assets.rs     deadlock-api.com catalog and item win rates
   src/locate.rs     Steam library and replay folder discovery

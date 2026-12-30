@@ -16,7 +16,7 @@ async fn main() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let catalog = assets::fetch_catalog(now).await.ok();
     let stats = assets::fetch_item_stats(me.hero_id, now - 30 * 86400).await.unwrap_or_default();
-    let user = prompt::build(&m, &r, prompt::Extras { catalog: catalog.as_ref(), item_stats: &stats });
+    let user = prompt::build(&m, &r, prompt::Extras { catalog: catalog.as_ref(), item_stats: &stats, farm: None });
     let started = std::time::Instant::now();
     let text = llm::complete_json(provider, &key, &a[3], prompt::SYSTEM, &user).await.unwrap();
     eprintln!("{} in {:.1}s, prompt ~{} tokens", a[3], started.elapsed().as_secs_f32(), user.len() / 4);

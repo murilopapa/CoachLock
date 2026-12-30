@@ -4,6 +4,7 @@ use std::fmt::Write;
 
 use crate::analysis::{Report, Severity, fmt_time, side_of};
 use crate::assets::{Catalog, ItemStat};
+use crate::farm::FarmReport;
 use crate::model::*;
 
 pub const SYSTEM: &str = "\
@@ -37,11 +38,12 @@ Conteúdo:
 
 Sobre winrate: itens caros e de late têm winrate inflado porque são comprados em jogos longos ou já ganhos. Compare itens de tier e horário de compra parecidos, e use o winrate como apoio, não como regra.";
 
-/// Optional data from deadlock-api.com that enriches the build analysis.
+/// Optional data from deadlock-api.com that enriches the analysis.
 #[derive(Default, Clone, Copy)]
 pub struct Extras<'a> {
     pub catalog: Option<&'a Catalog>,
     pub item_stats: &'a [ItemStat],
+    pub farm: Option<&'a FarmReport>,
 }
 
 pub fn build(m: &Match, r: &Report, extras: Extras) -> String {
@@ -197,9 +199,13 @@ pub fn build(m: &Match, r: &Report, extras: Extras) -> String {
     }
 
     build_sections(&mut s, m, me, extras);
+    if let Some(f) = extras.farm {
+        farm_section(&mut s, f);
+    }
 
     let _ = writeln!(s, "\n# Alertas automáticos (heurísticas já calculadas)");
-    for f in &r.findings {
+    let farm_findings = extras.farm.map_or(&[][..], |f| f.findings.as_slice());
+    for f in r.findings.iter().chain(farm_findings) {
         let sev = match f.severity {
             Severity::High => "ALTO",
             Severity::Medium => "MÉDIO",
@@ -215,6 +221,44 @@ pub fn build(m: &Match, r: &Report, extras: Extras) -> String {
         me.name, me.hero
     );
     s
+}
+
+fn farm_section(s: &mut String, f: &FarmReport) {
+    let e = &f.end;
+    let _ = writeln!(s, "
+# Farm do jogador (deadlock-api.com)");
+    let _ = writeln!(
+        s,
+        "Troopers da lane: {} de {} possíveis ({:.0}%; média da partida {:.0}%)",
+        e.creep_kills,
+        e.possible_creeps,
+        f.creep_pct * 100.0,
+        f.lobby_creep_pct * 100.0
+    );
+    let _ = writeln!(
+        s,
+        "Almas da wave: {} no abate + {} confirmando orbs ({:.0} em orbs a cada 100 de abate; média {:.0})",
+        e.gold_lane_creep,
+        e.gold_lane_creep_orbs,
+        f.orb_ratio * 100.0,
+        f.lobby_orb_ratio * 100.0
+    );
+    let _ = writeln!(s, "Denies: {} dele, {} dos oponentes de lane", e.denies, f.lane_opp_denies);
+    let _ = writeln!(
+        s,
+        "Jungle: {} neutros, {} almas (#{} de {}; média {:.0})",
+        e.neutral_kills, e.gold_neutral_creep, f.neutral_rank, f.players, f.lobby_neutral_souls
+    );
+    for p in &f.jungle {
+        let _ = writeln!(s, "  {}: {} neutros, {} almas", p.label, p.kills, p.souls);
+    }
+    if let Some(t) = &f.at_10 {
+        let _ = writeln!(
+            s,
+            "Aos 10:00: {} de {} troopers, {} neutros, {} denies",
+            t.creep_kills, t.possible_creeps, t.neutral_kills, t.denies
+        );
+    }
 }
 
 fn kind_label(kind: AbilityKind) -> &'static str {
