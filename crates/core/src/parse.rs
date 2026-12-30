@@ -143,6 +143,7 @@ struct PlayerAcc {
     samples: Vec<Sample>,
     purchases: Vec<Purchase>,
     track: Vec<TrackPoint>,
+    motion: Vec<MotionPoint>,
     casts: Vec<Cast>,
     ult: UltStats,
     /// Start of the current alive stretch with the ultimate ready.
@@ -207,6 +208,7 @@ pub fn parse_demo(path: &Path, mut progress: impl FnMut(f32)) -> Result<Match, P
     let mut winner = None;
     let mut next_sample = 0.0f32;
     let mut next_track = 0.0f32;
+    let mut next_motion = 0.0f32;
     let mut last_t = 0.0f32;
     let mut last_progress = 0.0f32;
     let mut tick_offset: Option<i64> = None;
@@ -292,13 +294,22 @@ pub fn parse_demo(path: &Path, mut progress: impl FnMut(f32)) -> Result<Match, P
 
         let want_sample = t >= next_sample;
         let want_track = t >= next_track;
-        if !(want_sample || want_track || !evs.is_empty()) {
+        let want_motion = t >= next_motion;
+        if !(want_sample || want_track || want_motion || !evs.is_empty()) {
             return;
         }
 
         let positions = positions(ctx, ck, pk, &mut players, want_sample.then_some(t));
         if want_sample {
             next_sample = t + SAMPLE_EVERY_S;
+        }
+        if want_motion {
+            next_motion = t + MOTION_EVERY_S;
+            for &(slot, _, [x, y, _], alive, hp) in &positions {
+                if alive && let Some(acc) = players.get_mut(&slot) {
+                    acc.motion.push(MotionPoint(t, x.round() as i32, y.round() as i32, hp));
+                }
+            }
         }
         if want_track {
             next_track = t + TRACK_EVERY_S;
@@ -409,6 +420,7 @@ pub fn parse_demo(path: &Path, mut progress: impl FnMut(f32)) -> Result<Match, P
             samples: a.samples,
             purchases: a.purchases,
             track: a.track,
+            motion: a.motion,
             casts: a.casts,
             ult: a.ult,
             items: a

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Bump when the parsed `Match` shape changes, so old caches are ignored.
-const CACHE_VERSION: u32 = 4;
+const CACHE_VERSION: u32 = 5;
 const KEYRING_SERVICE: &str = "coachlock";
 /// Names used before the app was renamed from LockCoach; data is moved over once.
 const LEGACY_KEYRING_SERVICE: &str = "lockcoach";
@@ -140,8 +140,8 @@ fn cache_dir(app: &AppHandle) -> CmdResult<PathBuf> {
     Ok(dir)
 }
 
-/// Cache key that changes when the replay file changes.
-fn cache_key(path: &Path) -> CmdResult<String> {
+/// Identifies a replay file; changes when the file changes.
+fn replay_key(path: &Path) -> CmdResult<String> {
     let meta = fs::metadata(path).map_err(|e| format!("replay não encontrado: {e}"))?;
     let modified = meta
         .modified()
@@ -151,7 +151,12 @@ fn cache_key(path: &Path) -> CmdResult<String> {
     let stem = path
         .file_stem()
         .map_or_else(|| "demo".into(), |s| s.to_string_lossy().into_owned());
-    Ok(format!("{stem}-{}-{modified}-v{CACHE_VERSION}", meta.len()))
+    Ok(format!("{stem}-{}-{modified}", meta.len()))
+}
+
+/// Key of the parsed-match cache: also changes when the parser output changes.
+fn cache_key(path: &Path) -> CmdResult<String> {
+    Ok(format!("{}-v{CACHE_VERSION}", replay_key(path)?))
 }
 
 fn entry(provider: Provider) -> CmdResult<keyring::Entry> {
@@ -537,7 +542,7 @@ async fn coach(
         .collect();
     let cache_file = cache_dir(&app)?.join(format!(
         "{}-p{slot}-{}-{safe_model}-c3.txt",
-        cache_key(&path)?,
+        replay_key(&path)?,
         provider.key_name()
     ));
     if !force && let Ok(text) = fs::read_to_string(&cache_file) {
@@ -677,6 +682,20 @@ fn migrate_legacy(app: &AppHandle) {
     }
 }
 
+/// Delete parsed-match caches written by older parser versions. AI reviews stay.
+fn prune_match_cache(app: &AppHandle) {
+    let Ok(entries) = cache_dir(app).and_then(|d| fs::read_dir(d).map_err(|e| e.to_string())) else {
+        return;
+    };
+    let current = format!("-v{CACHE_VERSION}.json");
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".json") && !name.ends_with(&current) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn load_settings(app: &AppHandle) -> Settings {
     config_path(app)
         .ok()
@@ -693,6 +712,7 @@ fn main() {
             let handle = app.handle();
             let state = app.state::<AppState>();
             migrate_legacy(handle);
+            prune_match_cache(handle);
             *state.settings.lock().unwrap() = load_settings(handle);
             *state.summaries.lock().unwrap() = load_summaries(handle);
             Ok(())

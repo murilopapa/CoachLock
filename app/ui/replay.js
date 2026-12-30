@@ -1,5 +1,5 @@
-// Minimap playback of a moment of the match: every hero's position, health,
-// casts and kills around a game time, from the parsed replay track.
+// Minimap playback of a moment of the match: every hero's position and health,
+// casts of the heroes near you, and kills around a game time.
 
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -13,68 +13,124 @@ const S = 1000; // SVG units for the whole map
 const TEAM_COLOR = { 2: "var(--amber)", 3: "var(--sapphire)" };
 const WINDOWS = [30, 60, 120];
 const SPEEDS = [0.5, 1, 2, 4];
-/// Track points further apart than this are a gap (dead, or not tracked).
-const MAX_GAP_S = 2.5;
+/// Casts of heroes further than this from you (Hammer units, ~76 m) are not shown.
+const NEAR_UNITS = 3000;
 /// How long kills and casts stay drawn.
 const KILL_SHOW_S = 6;
 const CAST_SHOW_S = 1.6;
+/// Smallest and largest visible map area while zooming, in SVG units.
+const MIN_VIEW = S * 0.06;
+const MAX_VIEW = S * 1.2;
 
 let view = null; // the open playback
 
-/// Position, health and alive state of a player at game time `t`, or null.
-function sampleAt(track, t) {
-  let lo = 0, hi = track.length - 1, i = -1;
+/// Playback samples `[t, x, y, hp]` of a player: the fine motion track when
+/// the cache has it, else the 1 s track.
+function samplesOf(p) {
+  if (p.motion?.length) return { pts: p.motion, gap: 0.75 };
+  return { pts: p.track.map((tp) => [tp.t, tp.x, tp.y, tp.hp]), gap: 2.5 };
+}
+
+/// Index of the last sample at or before `t`, or -1.
+function indexAt(pts, t) {
+  let lo = 0, hi = pts.length - 1, i = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    if (track[mid].t <= t) {
+    if (pts[mid][0] <= t) {
       i = mid;
       lo = mid + 1;
     } else hi = mid - 1;
   }
+  return i;
+}
+
+/// Catmull-Rom between p1 and p2, using p0 and p3 when they are part of the same stretch.
+const spline = (p0, p1, p2, p3, k) =>
+  0.5 * (2 * p1 + (-p0 + p2) * k + (2 * p0 - 5 * p1 + 4 * p2 - p3) * k * k + (-p0 + 3 * p1 - 3 * p2 + p3) * k * k * k);
+
+/// Position and health at `t`, or null while dead or not tracked.
+function positionAt(track, t) {
+  const { pts, gap } = track;
+  const i = indexAt(pts, t);
   if (i < 0) return null;
-  const a = track[i], b = track[i + 1];
-  if (b && b.t - a.t <= MAX_GAP_S) {
-    const k = (t - a.t) / (b.t - a.t);
-    return { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, hp: a.hp + (b.hp - a.hp) * k, hp_max: b.hp_max || a.hp_max };
+  const a = pts[i], b = pts[i + 1];
+  if (!b || b[0] - a[0] > gap) return t - a[0] <= gap ? { x: a[1], y: a[2], hp: a[3] } : null;
+  const prev = i > 0 && a[0] - pts[i - 1][0] <= gap ? pts[i - 1] : a;
+  const next = pts[i + 2] && pts[i + 2][0] - b[0] <= gap ? pts[i + 2] : b;
+  const k = (t - a[0]) / (b[0] - a[0]);
+  return {
+    x: spline(prev[1], a[1], b[1], next[1], k),
+    y: spline(prev[2], a[2], b[2], next[2], k),
+    hp: a[3] + (b[3] - a[3]) * k,
+  };
+}
+
+/// Last known position at or before `t` (where a dead hero fell).
+function lastPosition(track, t) {
+  const i = indexAt(track.pts, t);
+  return i < 0 ? null : { x: track.pts[i][1], y: track.pts[i][2] };
+}
+
+/// Max health at `t` from the 1 s track.
+function hpMaxAt(p, t) {
+  let lo = 0, hi = p.track.length - 1, best = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (p.track[mid].t <= t) {
+      best = p.track[mid].hp_max;
+      lo = mid + 1;
+    } else hi = mid - 1;
   }
-  return t - a.t <= 1.2 ? a : null;
+  return best;
+}
+
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+/// Whether hero `p` was near the followed hero at `t`.
+function isNear(v, p, t) {
+  if (p.slot === v.slot) return true;
+  const me = positionAt(v.tracks.get(v.slot), t) ?? lastPosition(v.tracks.get(v.slot), t);
+  const other = positionAt(v.tracks.get(p.slot), t);
+  return Boolean(me && other && dist(me, other) <= NEAR_UNITS);
 }
 
 /// Events in the window, for the side list.
-function eventsIn(m, slot, t0, t1) {
+function eventsIn(v) {
+  const m = v.match;
   const hero = (s) => m.players.find((p) => p.slot === s)?.hero ?? "?";
   const out = [];
   for (const k of m.kills) {
-    if (k.t < t0 || k.t > t1) continue;
-    const mine = k.victim === slot ? "my-death" : k.attacker === slot || k.assisters.includes(slot) ? "my-kill" : "";
+    if (k.t < v.t0 || k.t > v.t1) continue;
+    const mine = k.victim === v.slot ? "my-death" : k.attacker === v.slot || k.assisters.includes(v.slot) ? "my-kill" : "";
     out.push({ t: k.t, cls: `kill ${mine}`, text: `${k.attacker != null && k.attacker !== k.victim ? esc(hero(k.attacker)) : "tropa/torre"} matou <b>${esc(hero(k.victim))}</b>` });
   }
   for (const p of m.players) {
+    const me = p.slot === v.slot;
     for (const c of p.casts) {
-      if (c.t < t0 || c.t > t1) continue;
-      if (p.slot !== slot && c.kind !== "ultimate") continue;
-      out.push({ t: c.t, cls: `cast ${c.kind}${p.slot === slot ? " me" : ""}`, text: `${esc(p.hero)}: ${esc(c.ability)}${c.kind === "ultimate" ? " (ult)" : ""}` });
+      if (c.t < v.t0 || c.t > v.t1) continue;
+      // Others: only ults of heroes near you; their other casts show on the map.
+      if (!me && (c.kind !== "ultimate" || !isNear(v, p, c.t))) continue;
+      out.push({ t: c.t, cls: `cast ${c.kind}${me ? " me" : ""}`, text: `${esc(p.hero)}: ${esc(c.ability)}${c.kind === "ultimate" ? " (ult)" : ""}` });
     }
   }
-  const me = m.players.find((p) => p.slot === slot);
+  const me = m.players.find((p) => p.slot === v.slot);
   for (const b of me?.purchases ?? []) {
-    if (b.t >= t0 && b.t <= t1) out.push({ t: b.t, cls: "buy", text: `${b.sold ? "Vendeu" : "Comprou"} ${esc(b.item)}` });
+    if (b.t >= v.t0 && b.t <= v.t1) out.push({ t: b.t, cls: "buy", text: `${b.sold ? "Vendeu" : "Comprou"} ${esc(b.item)}` });
   }
   return out.sort((a, b) => a.t - b.t);
 }
 
-/// SVG viewBox around where the action is: the focus player's path and the kills.
-function focusBox(m, slot, t0, t1, px, py) {
+/// SVG viewBox around where the action is: the followed hero's path and the kills.
+function focusBox(v) {
   const pts = [];
-  const me = m.players.find((p) => p.slot === slot);
-  for (const tp of me?.track ?? []) if (tp.t >= t0 && tp.t <= t1) pts.push([px(tp.x), py(tp.y)]);
-  for (const k of m.kills) if (k.t >= t0 && k.t <= t1) pts.push([px(k.pos[0]), py(k.pos[1])]);
+  const me = v.match.players.find((p) => p.slot === v.slot);
+  for (const tp of me?.track ?? []) if (tp.t >= v.t0 && tp.t <= v.t1) pts.push([v.px(tp.x), v.py(tp.y)]);
+  for (const k of v.match.kills) if (k.t >= v.t0 && k.t <= v.t1) pts.push([v.px(k.pos[0]), v.py(k.pos[1])]);
   if (!pts.length) return [0, 0, S, S];
   const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
   const size = Math.min(S, Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)) * 1.5, S * 0.4);
   const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cy = (Math.min(...ys) + Math.max(...ys)) / 2;
-  const x = Math.min(Math.max(cx - size / 2, 0), S - size), y = Math.min(Math.max(cy - size / 2, 0), S - size);
-  return [x, y, size, size];
+  return [cx - size / 2, cy - size / 2, size, size];
 }
 
 /**
@@ -92,18 +148,23 @@ export function openReplay({ match, slot, t, catalog, title, note }) {
   const R = catalog?.map?.radius;
   let px, py;
   if (R) {
-    px = (v) => (v / R / 2 + 0.5) * S;
-    py = (v) => (0.5 - v / R / 2) * S;
+    px = (x) => (x / R / 2 + 0.5) * S;
+    py = (y) => (0.5 - y / R / 2) * S;
   } else {
     const all = match.players.flatMap((p) => p.track);
     const xs = all.map((p) => p.x), ys = all.map((p) => p.y);
     const span = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys), 1);
     const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cy = (Math.min(...ys) + Math.max(...ys)) / 2;
-    px = (v) => ((v - cx) / span + 0.5) * S;
-    py = (v) => (0.5 - (v - cy) / span) * S;
+    px = (x) => ((x - cx) / span + 0.5) * S;
+    py = (y) => (0.5 - (y - cy) / span) * S;
   }
   view?.stop();
-  view = { match, slot, center: t, win: 30, speed: 1, zoom: true, playing: false, t: 0, px, py, catalog, raf: 0, last: 0 };
+  view = {
+    match, slot, catalog, px, py,
+    center: t, win: 30, speed: 1, playing: false, t: 0, raf: 0, last: 0,
+    tracks: new Map(match.players.map((p) => [p.slot, samplesOf(p)])),
+    box: [0, 0, S, S],
+  };
   view.stop = () => {
     cancelAnimationFrame(view.raf);
     view.playing = false;
@@ -115,25 +176,38 @@ export function openReplay({ match, slot, t, catalog, title, note }) {
       <button class="btn ghost small" data-act="close">Fechar</button>
     </div>
     <div class="rp-body">
-      <div class="rp-stage"><svg id="rp-svg" preserveAspectRatio="xMidYMid meet"></svg></div>
+      <div class="rp-stage">
+        <svg id="rp-svg" preserveAspectRatio="xMidYMid meet"></svg>
+        <div class="rp-map-tools">
+          <button class="btn ghost small" data-act="zoom-in" title="Aproximar">+</button>
+          <button class="btn ghost small" data-act="zoom-out" title="Afastar">−</button>
+          <button class="btn ghost small" data-act="fit" title="Voltar pro lance">Lance</button>
+          <button class="btn ghost small" data-act="all" title="Mapa inteiro">Mapa</button>
+        </div>
+      </div>
       <aside class="rp-side">
         <h4>Eventos</h4>
         <ol id="rp-events" class="rp-events"></ol>
-        <p class="muted tiny">Ults de todo mundo, as suas habilidades e itens, e as kills. Clique pra pular.</p>
+        <p class="muted tiny">Kills, as suas habilidades e itens, e as ults de quem estava perto de você. Clique pra pular.</p>
       </aside>
     </div>
     <div class="rp-controls">
       <button class="btn small" data-act="play">▶</button>
       <span id="rp-clock" class="rp-clock"></span>
-      <input id="rp-scrub" type="range" step="0.1">
+      <input id="rp-scrub" type="range" step="0.05">
       <label class="row tiny">Janela <select id="rp-win">${WINDOWS.map((w) => `<option value="${w}">±${w}s</option>`).join("")}</select></label>
       <label class="row tiny">Velocidade <select id="rp-speed">${SPEEDS.map((s) => `<option value="${s}" ${s === 1 ? "selected" : ""}>${s}x</option>`).join("")}</select></label>
-      <label class="row tiny"><input id="rp-zoom" type="checkbox" checked> Zoom no lance</label>
-    </div>`;
+    </div>
+    <p class="muted tiny rp-hint">Arraste pra mover o mapa, use a roda do mouse pro zoom e dê duplo clique pra voltar pro lance.</p>`;
 
-  dlg.querySelector('[data-act="close"]').onclick = () => dlg.close();
+  const act = (name, fn) => (dlg.querySelector(`[data-act="${name}"]`).onclick = fn);
+  act("close", () => dlg.close());
+  act("play", togglePlay);
+  act("zoom-in", () => zoomBy(0.7));
+  act("zoom-out", () => zoomBy(1 / 0.7));
+  act("fit", () => setBox(focusBox(view)));
+  act("all", () => setBox([0, 0, S, S]));
   dlg.onclose = () => view?.stop();
-  dlg.querySelector('[data-act="play"]').onclick = togglePlay;
   dlg.querySelector("#rp-scrub").oninput = (e) => {
     view.t = Number(e.target.value);
     draw();
@@ -141,12 +215,9 @@ export function openReplay({ match, slot, t, catalog, title, note }) {
   dlg.querySelector("#rp-win").onchange = (e) => {
     view.win = Number(e.target.value);
     setup();
+    setBox(focusBox(view));
   };
   dlg.querySelector("#rp-speed").onchange = (e) => (view.speed = Number(e.target.value));
-  dlg.querySelector("#rp-zoom").onchange = (e) => {
-    view.zoom = e.target.checked;
-    setup();
-  };
   dlg.querySelector("#rp-events").onclick = (e) => {
     const li = e.target.closest("[data-t]");
     if (!li) return;
@@ -156,43 +227,121 @@ export function openReplay({ match, slot, t, catalog, title, note }) {
 
   dlg.showModal();
   setup();
+  bindPanZoom(dlg.querySelector("#rp-svg"));
+  setBox(focusBox(view));
   view.t = view.t0;
   draw();
   togglePlay();
 }
 
-/// Recompute the window, zoom, static map layer and event list.
+// ---------- Pan and zoom ----------
+
+function setBox(box) {
+  const v = view;
+  const size = Math.min(MAX_VIEW, Math.max(MIN_VIEW, box[2]));
+  const cx = box[0] + box[2] / 2, cy = box[1] + box[3] / 2;
+  // Keep the centre over the map, with some margin past the edges.
+  const x = Math.min(Math.max(cx, -S * 0.1), S * 1.1) - size / 2;
+  const y = Math.min(Math.max(cy, -S * 0.1), S * 1.1) - size / 2;
+  v.box = [x, y, size, size];
+  document.querySelector("#rp-svg").setAttribute("viewBox", v.box.join(" "));
+  draw();
+}
+
+/// Zoom by `factor` (<1 zooms in), keeping the point under (fx, fy) in place.
+function zoomBy(factor, fx = 0.5, fy = 0.5) {
+  const [x, y, w, h] = view.box;
+  const nw = Math.min(MAX_VIEW, Math.max(MIN_VIEW, w * factor));
+  const nh = nw * (h / w);
+  setBox([x + (w - nw) * fx, y + (h - nh) * fy, nw, nh]);
+}
+
+function bindPanZoom(svg) {
+  // Fraction of the drawing under a client point (the stage is square).
+  const frac = (e) => {
+    const r = svg.getBoundingClientRect();
+    const side = Math.min(r.width, r.height);
+    return [(e.clientX - r.left - (r.width - side) / 2) / side, (e.clientY - r.top - (r.height - side) / 2) / side];
+  };
+  svg.addEventListener(
+    "wheel",
+    (e) => {
+      e.preventDefault();
+      const [fx, fy] = frac(e);
+      zoomBy(Math.exp(e.deltaY * 0.0015), fx, fy);
+    },
+    { passive: false }
+  );
+  let drag = null;
+  svg.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    svg.setPointerCapture(e.pointerId);
+    drag = { x: e.clientX, y: e.clientY, box: [...view.box] };
+    svg.classList.add("dragging");
+  });
+  svg.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    const r = svg.getBoundingClientRect();
+    const scale = drag.box[2] / Math.min(r.width, r.height);
+    setBox([drag.box[0] - (e.clientX - drag.x) * scale, drag.box[1] - (e.clientY - drag.y) * scale, drag.box[2], drag.box[3]]);
+  });
+  const end = () => {
+    drag = null;
+    svg.classList.remove("dragging");
+  };
+  svg.addEventListener("pointerup", end);
+  svg.addEventListener("pointercancel", end);
+  svg.addEventListener("dblclick", () => setBox(focusBox(view)));
+}
+
+// ---------- Drawing ----------
+
+/// Recompute the window, the static map layer, the hero markers and the event list.
 function setup() {
   const v = view;
   const m = v.match;
   v.t0 = Math.max(0, v.center - v.win);
   v.t1 = Math.min(m.duration_s, v.center + v.win);
   v.t = Math.min(Math.max(v.t, v.t0), v.t1);
-  v.box = v.zoom ? focusBox(m, v.slot, v.t0, v.t1, v.px, v.py) : [0, 0, S, S];
-  v.unit = v.box[2] / 100; // scales markers with the zoom
 
   const svg = document.querySelector("#rp-svg");
-  svg.setAttribute("viewBox", v.box.join(" "));
   const mapImg = v.catalog?.map?.image;
   const me = m.players.find((p) => p.slot === v.slot);
   let path = "", prev = null;
   for (const tp of me?.track ?? []) {
     if (tp.t < v.t0 || tp.t > v.t1) continue;
-    path += `${!prev || tp.t - prev.t > MAX_GAP_S ? "M" : "L"}${v.px(tp.x).toFixed(1)},${v.py(tp.y).toFixed(1)}`;
+    path += `${!prev || tp.t - prev.t > 2.5 ? "M" : "L"}${v.px(tp.x).toFixed(1)},${v.py(tp.y).toFixed(1)}`;
     prev = tp;
   }
+  // Heroes are drawn in a 1-unit-radius frame and placed with a transform each frame.
+  const heroes = [...m.players]
+    .sort((a, b) => (a.slot === v.slot) - (b.slot === v.slot))
+    .map((p) => {
+      const mine = p.slot === v.slot;
+      const icon = v.catalog?.heroes?.[p.hero_id]?.icon;
+      return `<g class="rp-hero" data-slot="${p.slot}" style="display:none">
+        <circle r="1.2" fill="${TEAM_COLOR[p.team]}" stroke="${mine ? "#fff" : "#000"}" stroke-width="${mine ? 0.22 : 0.1}"/>
+        ${icon ? `<image href="${esc(icon)}" x="-1" y="-1" width="2" height="2" clip-path="url(#rp-clip)"/>` : `<circle r="1" fill="var(--panel-2)"/>`}
+        <rect class="hp-bg" x="-1" y="1.45" width="2" height="0.32" rx="0.12" fill="#000" opacity=".7"/>
+        <rect class="hp" x="-1" y="1.45" width="2" height="0.32" rx="0.12"/>
+        <text class="cast" y="-1.65" text-anchor="middle" font-weight="700" stroke="#000" stroke-width="0.16" paint-order="stroke"></text>
+        <title>${esc(p.hero)} · ${esc(p.name)}</title></g>`;
+    })
+    .join("");
   svg.innerHTML = `
     <defs><clipPath id="rp-clip" clipPathUnits="objectBoundingBox"><circle cx=".5" cy=".5" r=".5"/></clipPath></defs>
+    <rect x="${-S}" y="${-S}" width="${S * 3}" height="${S * 3}" fill="#0b0a09"/>
     ${mapImg ? `<image href="${esc(mapImg)}" x="0" y="0" width="${S}" height="${S}" style="filter: brightness(1.7) contrast(1.15)"/>` : `<rect width="${S}" height="${S}" fill="var(--panel-2)"/>`}
-    <path d="${path}" fill="none" stroke="#fff" stroke-width="${v.unit * 0.35}" stroke-dasharray="${v.unit} ${v.unit}" opacity=".35"/>
-    <g id="rp-dyn"></g>`;
+    <path id="rp-path" d="${path}" fill="none" stroke="#fff" opacity=".35"/>
+    <g id="rp-kills"></g>
+    <g id="rp-heroes">${heroes}</g>`;
+  v.heroEls = new Map([...svg.querySelectorAll(".rp-hero")].map((g) => [Number(g.dataset.slot), g]));
 
   const scrub = document.querySelector("#rp-scrub");
   scrub.min = v.t0;
   scrub.max = v.t1;
-  const events = eventsIn(m, v.slot, v.t0, v.t1);
   document.querySelector("#rp-events").innerHTML =
-    events.map((e) => `<li class="${e.cls}" data-t="${e.t}"><span class="rp-t">${fmtTime(e.t)}</span>${e.text}</li>`).join("") ||
+    eventsIn(v).map((e) => `<li class="${e.cls}" data-t="${e.t}"><span class="rp-t">${fmtTime(e.t)}</span>${e.text}</li>`).join("") ||
     `<li class="muted">Nada nessa janela.</li>`;
   draw();
 }
@@ -223,46 +372,56 @@ function tick(now) {
 /// Redraw heroes, casts and kills at `view.t`.
 function draw() {
   const v = view;
-  const dyn = document.querySelector("#rp-dyn");
-  if (!v || !dyn) return;
+  if (!v?.heroEls) return;
   const m = v.match;
-  const u = v.unit;
-  let out = "";
+  // Marker size follows the zoom so heroes stay readable.
+  const u = v.box[2] / 100;
+  const path = document.querySelector("#rp-path");
+  path?.setAttribute("stroke-width", u * 0.35);
+  path?.setAttribute("stroke-dasharray", `${u} ${u}`);
 
+  let kills = "";
   for (const k of m.kills) {
     if (k.t > v.t || v.t - k.t > KILL_SHOW_S) continue;
     const x = v.px(k.pos[0]), y = v.py(k.pos[1]);
     const fade = 1 - (v.t - k.t) / KILL_SHOW_S;
     const c = k.victim === v.slot ? "var(--bad)" : "#fff";
-    out += `<g opacity="${fade.toFixed(2)}" stroke="${c}" stroke-width="${u * 0.6}" stroke-linecap="round">
+    kills += `<g opacity="${fade.toFixed(2)}" stroke="${c}" stroke-width="${u * 0.6}" stroke-linecap="round">
       <line x1="${x - u * 1.6}" y1="${y - u * 1.6}" x2="${x + u * 1.6}" y2="${y + u * 1.6}"/>
       <line x1="${x + u * 1.6}" y1="${y - u * 1.6}" x2="${x - u * 1.6}" y2="${y + u * 1.6}"/></g>`;
   }
+  document.querySelector("#rp-kills").innerHTML = kills;
 
-  // Focus player last, so it is drawn on top.
-  const players = [...m.players].sort((a, b) => (a.slot === v.slot) - (b.slot === v.slot));
-  for (const p of players) {
-    const s = sampleAt(p.track, v.t);
-    if (!s) continue;
-    const x = v.px(s.x), y = v.py(s.y);
-    const me = p.slot === v.slot;
-    const r = u * (me ? 2.6 : 2);
-    const icon = v.catalog?.heroes?.[p.hero_id]?.icon;
-    const hpPct = s.hp_max > 0 ? Math.max(0, Math.min(1, s.hp / s.hp_max)) : null;
-    out += `<g class="rp-hero">
-      <circle cx="${x}" cy="${y}" r="${r + u * 0.45}" fill="${TEAM_COLOR[p.team]}" stroke="${me ? "#fff" : "#000"}" stroke-width="${u * (me ? 0.5 : 0.2)}"/>
-      ${icon ? `<image href="${esc(icon)}" x="${x - r}" y="${y - r}" width="${r * 2}" height="${r * 2}" clip-path="url(#rp-clip)"/>` : `<circle cx="${x}" cy="${y}" r="${r}" fill="var(--panel-2)"/>`}
-      ${hpPct == null ? "" : `<rect x="${x - r}" y="${y + r + u * 0.8}" width="${r * 2}" height="${u * 0.7}" fill="#000" opacity=".7"/>
-        <rect x="${x - r}" y="${y + r + u * 0.8}" width="${r * 2 * hpPct}" height="${u * 0.7}" fill="${hpPct < 0.3 ? "var(--bad)" : "var(--good)"}"/>`}
-      <title>${esc(p.hero)} · ${esc(p.name)}${hpPct == null ? "" : ` · ${Math.round(s.hp)} HP`}</title></g>`;
-    const cast = p.casts.findLast((c) => c.t <= v.t && v.t - c.t <= CAST_SHOW_S && (me || c.kind === "ultimate"));
+  const focus = positionAt(v.tracks.get(v.slot), v.t) ?? lastPosition(v.tracks.get(v.slot), v.t);
+  for (const p of m.players) {
+    const g = v.heroEls.get(p.slot);
+    const s = positionAt(v.tracks.get(p.slot), v.t);
+    if (!s) {
+      g.style.display = "none";
+      continue;
+    }
+    const mine = p.slot === v.slot;
+    g.style.display = "";
+    g.setAttribute("transform", `translate(${v.px(s.x).toFixed(2)} ${v.py(s.y).toFixed(2)}) scale(${(u * (mine ? 2.6 : 2)).toFixed(3)})`);
+    const hpMax = hpMaxAt(p, v.t);
+    const hp = g.querySelector(".hp");
+    const pct = hpMax > 0 ? Math.max(0, Math.min(1, s.hp / hpMax)) : null;
+    g.querySelector(".hp-bg").style.display = hp.style.display = pct == null ? "none" : "";
+    if (pct != null) {
+      hp.setAttribute("width", (2 * pct).toFixed(3));
+      hp.setAttribute("fill", pct < 0.3 ? "var(--bad)" : "var(--good)");
+    }
+    // Casts only for you and for heroes close to you; the rest is just position.
+    const near = mine || (focus && dist(focus, s) <= NEAR_UNITS);
+    const cast = near ? p.casts.findLast((c) => c.t <= v.t && v.t - c.t <= CAST_SHOW_S && (mine || c.kind !== "item")) : null;
+    const label = g.querySelector(".cast");
     if (cast) {
       const ult = cast.kind === "ultimate";
-      out += `<text x="${x}" y="${y - r - u * 1.2}" text-anchor="middle" font-size="${u * (ult ? 2.2 : 1.7)}" font-weight="700"
-        fill="${ult ? "var(--ult)" : cast.kind === "item" ? "#ddd" : "#fff"}" stroke="#000" stroke-width="${u * 0.35}" paint-order="stroke">${esc(cast.ability)}</text>`;
-    }
+      label.textContent = cast.ability;
+      label.setAttribute("font-size", ult ? 0.95 : 0.75);
+      label.setAttribute("fill", ult ? "var(--ult)" : cast.kind === "item" ? "#ddd" : "#fff");
+    } else label.textContent = "";
   }
-  dyn.innerHTML = out;
 
   document.querySelector("#rp-clock").innerHTML = `<b>${fmtTime(v.t)}</b> <span class="muted">${fmtDelta(v.t - v.center)}</span>`;
   document.querySelector("#rp-scrub").value = v.t;

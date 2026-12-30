@@ -72,6 +72,9 @@ pub struct Player {
     pub purchases: Vec<Purchase>,
     /// Position track while alive, every `TRACK_EVERY_S` seconds.
     pub track: Vec<TrackPoint>,
+    /// Fine-grained position while alive, every `MOTION_EVERY_S` seconds, for playback.
+    #[serde(default)]
+    pub motion: Vec<MotionPoint>,
     /// Signature ability, ultimate and active item casts.
     pub casts: Vec<Cast>,
     pub ult: UltStats,
@@ -168,6 +171,10 @@ pub struct TrackPoint {
     pub hp_max: i32,
 }
 
+/// Compact playback sample: `[t, x, y, hp]`, position rounded to whole units.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MotionPoint(pub f32, pub i32, pub i32, pub i32);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Kill {
     pub t: f32,
@@ -200,6 +207,7 @@ pub struct Objective {
 
 pub const SAMPLE_EVERY_S: f32 = 30.0;
 pub const TRACK_EVERY_S: f32 = 1.0;
+pub const MOTION_EVERY_S: f32 = 0.25;
 /// Radius used for "nearby" checks around a death, in Hammer units.
 pub const NEAR_RADIUS: f32 = 2000.0;
 
