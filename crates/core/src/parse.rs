@@ -128,6 +128,8 @@ impl PawnKeys {
 struct RulesKeys {
     start: Option<u64>,
     paused_ticks: Option<u64>,
+    paused: Option<u64>,
+    pause_start: Option<u64>,
 }
 
 /// Live state for one player while streaming.
@@ -246,6 +248,8 @@ pub fn parse_demo(path: &Path, mut progress: impl FnMut(f32)) -> Result<Match, P
             rk = Some(RulesKeys {
                 start: s.resolve_field_key("m_pGameRules.m_flGameStartTime"),
                 paused_ticks: s.resolve_field_key("m_pGameRules.m_nTotalPausedTicks"),
+                paused: s.resolve_field_key("m_pGameRules.m_bGamePaused"),
+                pause_start: s.resolve_field_key("m_pGameRules.m_nPauseStartTick"),
             });
         }
         let (Some(ck), Some(pk), Some(rk)) = (&ck, &pk, &rk) else {
@@ -470,8 +474,13 @@ fn game_clock(ctx: &Context, rk: &RulesKeys, offset: i64) -> Option<Clock> {
     if start <= 0.0 {
         return None;
     }
-    let paused = rules.get_i64(rk.paused_ticks);
-    let now = (i64::from(ctx.tick()) + offset - paused) as f32 * ctx.tick_interval();
+    let server_tick = i64::from(ctx.tick()) + offset;
+    // `m_nTotalPausedTicks` only grows when a pause ends, so add the running one.
+    let mut paused = rules.get_i64(rk.paused_ticks);
+    if rules.get_bool(rk.paused) {
+        paused += (server_tick - rules.get_i64(rk.pause_start)).max(0);
+    }
+    let now = (server_tick - paused) as f32 * ctx.tick_interval();
     Some(Clock {
         t: now - start,
         now,

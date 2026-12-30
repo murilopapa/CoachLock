@@ -120,15 +120,24 @@ function eventsIn(v) {
   return out.sort((a, b) => a.t - b.t);
 }
 
-/// SVG viewBox around where the action is: the followed hero's path and the kills.
+/// SVG viewBox around where the action is: the followed hero's path up to just after
+/// the moment (not the walk back from a respawn) and the kills.
 function focusBox(v) {
   const pts = [];
   const me = v.match.players.find((p) => p.slot === v.slot);
-  for (const tp of me?.track ?? []) if (tp.t >= v.t0 && tp.t <= v.t1) pts.push([v.px(tp.x), v.py(tp.y)]);
-  for (const k of v.match.kills) if (k.t >= v.t0 && k.t <= v.t1) pts.push([v.px(k.pos[0]), v.py(k.pos[1])]);
+  const until = Math.min(v.t1, v.center + 10);
+  for (const tp of me?.track ?? []) if (tp.t >= v.t0 && tp.t <= until) pts.push([v.px(tp.x), v.py(tp.y)]);
+  const track = v.tracks.get(v.slot);
+  for (const k of v.match.kills) {
+    if (k.t < v.t0 || k.t > v.t1) continue;
+    const here = positionAt(track, k.t) ?? lastPosition(track, k.t);
+    const involved = k.victim === v.slot || k.attacker === v.slot || k.assisters.includes(v.slot);
+    if (involved || (here && dist(here, { x: k.pos[0], y: k.pos[1] }) <= NEAR_UNITS)) pts.push([v.px(k.pos[0]), v.py(k.pos[1])]);
+  }
   if (!pts.length) return [0, 0, S, S];
   const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
-  const size = Math.min(S, Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)) * 1.5, S * 0.4);
+  const extent = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+  const size = Math.min(S, Math.max(extent * 1.3, S * 0.25));
   const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cy = (Math.min(...ys) + Math.max(...ys)) / 2;
   return [cx - size / 2, cy - size / 2, size, size];
 }

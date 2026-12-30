@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Bump when the parsed `Match` shape changes, so old caches are ignored.
-const CACHE_VERSION: u32 = 5;
+const CACHE_VERSION: u32 = 6;
 const KEYRING_SERVICE: &str = "coachlock";
 /// Names used before the app was renamed from LockCoach; data is moved over once.
 const LEGACY_KEYRING_SERVICE: &str = "lockcoach";
