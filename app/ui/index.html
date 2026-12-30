@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LockCoach</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 512 512" aria-hidden="true"><circle cx="256" cy="256" r="150" fill="none" stroke="currentColor" stroke-width="44"/><rect x="234" y="60" width="44" height="130" rx="22" fill="currentColor"/><rect x="234" y="322" width="44" height="130" rx="22" fill="var(--sapphire)"/></svg>
+      <span>LockCoach</span>
+    </div>
+    <div class="topbar-right">
+      <span id="ai-chip" class="chip">IA: não configurada</span>
+      <button id="btn-settings" class="btn ghost">Configurações</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <h2>Replays</h2>
+        <div class="row">
+          <button id="btn-refresh" class="btn ghost small" title="Procurar de novo">Atualizar</button>
+          <button id="btn-add-dir" class="btn ghost small" title="Adicionar uma pasta com .dem">+ Pasta</button>
+        </div>
+      </div>
+      <p id="dirs" class="muted tiny"></p>
+      <ul id="demo-list" class="demo-list"></ul>
+    </aside>
+
+    <main id="main" class="main">
+      <section id="empty" class="empty">
+        <h1>Escolhe um replay</h1>
+        <p class="muted">O LockCoach procura os <code>.dem</code> na pasta do Deadlock. Pra baixar um replay, assiste ele uma vez pelo jogo.</p>
+      </section>
+
+      <section id="loading" class="empty hidden">
+        <h1>Lendo o replay…</h1>
+        <div class="progress"><div id="progress-bar"></div></div>
+        <p id="progress-text" class="muted">0%</p>
+      </section>
+
+      <section id="match" class="hidden"></section>
+    </main>
+  </div>
+
+  <dialog id="settings" class="dialog">
+    <form method="dialog" id="settings-form">
+      <h2>Configurações</h2>
+
+      <label class="field">
+        <span>Provedor de IA</span>
+        <select id="set-provider">
+          <option value="anthropic">Anthropic (Claude)</option>
+          <option value="openai">OpenAI (GPT)</option>
+          <option value="gemini">Google (Gemini)</option>
+        </select>
+      </label>
+
+      <label class="field">
+        <span>API key <em id="key-state" class="muted"></em></span>
+        <input id="set-key" type="password" autocomplete="off" placeholder="Cole a key aqui (fica no Gerenciador de Credenciais do Windows)">
+      </label>
+      <div class="row">
+        <button type="button" id="btn-save-key" class="btn small">Salvar key</button>
+        <button type="button" id="btn-clear-key" class="btn ghost small">Apagar key</button>
+      </div>
+
+      <label class="field">
+        <span>Modelo <em id="model-state" class="muted"></em></span>
+        <div class="row">
+          <select id="set-model" class="grow"></select>
+          <button type="button" id="btn-models" class="btn ghost small" title="Buscar a lista de novo">Atualizar</button>
+          <button type="button" id="btn-test-model" class="btn ghost small" title="Manda um prompt curtinho pra ver se o modelo responde">Testar</button>
+        </div>
+        <input id="set-model-custom" class="hidden" placeholder="Nome exato do modelo">
+      </label>
+
+      <label class="field">
+        <span>Seu SteamID64 <em class="muted">(vazio = detectar pelo Steam)</em></span>
+        <input id="set-steam" inputmode="numeric" placeholder="7656119...">
+      </label>
+
+      <p id="settings-msg" class="muted tiny"></p>
+      <div class="row end">
+        <button value="cancel" class="btn ghost">Fechar</button>
+        <button id="btn-save-settings" value="default" class="btn primary">Salvar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="prompt-dialog" class="dialog wide">
+    <form method="dialog">
+      <h2>Dados enviados pra IA</h2>
+      <pre id="prompt-text" class="prompt-text"></pre>
+      <div class="row end"><button class="btn">Fechar</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

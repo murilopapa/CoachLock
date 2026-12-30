@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "app/src-tauri"]
+
+# The replay parser is far too slow unoptimized; keep dev builds usable.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.lockcoach-core]
+opt-level = 3

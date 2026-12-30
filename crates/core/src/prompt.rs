@@ -1,0 +1,354 @@
+//! Compact text summary of a match, sent to the LLM for coaching.
+
+use std::fmt::Write;
+
+use crate::analysis::{Report, Severity, fmt_time, side_of};
+use crate::assets::{Catalog, ItemStat};
+use crate::model::*;
+
+pub const SYSTEM: &str = "\
+Você é um coach experiente de Deadlock (o MOBA/hero shooter 6v6 da Valve). \
+Você recebe dados extraídos do arquivo de replay de UMA partida e analisa o desempenho de UM jogador. \
+Responda em português do Brasil, direto, num tom de coach amigo.
+
+Regras:
+- Baseie cada crítica nos dados fornecidos e cite o minuto (mm:ss) sempre que possível.
+- Não invente o que não está nos dados (visão, mira, posição exata no mapa). Se algo for suposição, diga que é suposição.
+- Você TEM dados de habilidades: casts com horário, ult pronta ou não e habilidades disponíveis em cada morte. \"Pronta\" quer dizer fora de cooldown; o jogador pode ter estado stunado ou silenciado, e algumas ults têm condição de uso (ex.: alvo com vida baixa). Leve isso em conta e use o seu conhecimento do kit do herói (quais habilidades são de fuga, de defesa, de dano).
+- Compare com a média da partida e com o oponente de lane quando fizer sentido.
+- Priorize: o que mais custou a partida vem primeiro.
+- Seja justo: reconheça o que o jogador fez bem com o mesmo cuidado que aponta os erros. Elogio também precisa de minuto e número.
+
+Formato (Markdown):
+## Resumo
+2-3 frases sobre a partida do jogador, com o ponto mais forte e o mais fraco.
+## O que foi bem
+2 a 4 pontos concretos (kills importantes, ult bem usada, lane, farm, objetivos, build). Use os alertas BOM e procure outros nos dados. Diga por que ajudou o time.
+## Principais erros
+Lista numerada (3 a 5 itens). Cada item: o que aconteceu (com minuto), por que é ruim, o que fazer no lugar.
+## Build: o que trocar
+2 a 4 trocas concretas no formato \"**Trocaria X por Y** (minuto da compra): porque ...\". Justifique com os heróis e itens inimigos, o kit do herói, o que aconteceu na partida (mortes, dano sofrido) e o winrate. Se a build estava boa, diga isso e aponte só o que ajustaria.
+## Build sugerida pra próxima
+Contra uma composição parecida com essa: early (até ~10 min), mid e late, com os itens em ordem e uma linha de motivo por fase. Use só itens que existem na lista da loja.
+
+Sobre winrate: itens caros e de late têm winrate inflado porque são comprados em jogos longos ou já ganhos. Compare itens de tier e horário de compra parecidos, e use o winrate como apoio, não como regra.
+## Foco pra próxima partida
+Uma única coisa concreta pra treinar.";
+
+/// Optional data from deadlock-api.com that enriches the build analysis.
+#[derive(Default, Clone, Copy)]
+pub struct Extras<'a> {
+    pub catalog: Option<&'a Catalog>,
+    pub item_stats: &'a [ItemStat],
+}
+
+pub fn build(m: &Match, r: &Report, extras: Extras) -> String {
+    let Some(me) = m.player(r.slot) else {
+        return String::new();
+    };
+    let mut s = String::new();
+    let result = match r.won {
+        Some(true) => "VITÓRIA",
+        Some(false) => "DERROTA",
+        None => "resultado desconhecido",
+    };
+    let _ = writeln!(
+        s,
+        "# Partida\nDuração: {} | Resultado do jogador: {}",
+        fmt_time(m.duration_s),
+        result
+    );
+    let _ = writeln!(
+        s,
+        "\n# Jogador analisado\n{} jogando de {} (time {}), lane {}. Oponente(s) de lane: {}.",
+        me.name,
+        me.hero,
+        team_label(me.team),
+        me.lane,
+        if r.compare.lane_opponents.is_empty() {
+            "?".into()
+        } else {
+            r.compare.lane_opponents.join(", ")
+        }
+    );
+
+    let _ = writeln!(s, "\n# Placar final (herói | time | K/D/A | souls | last hits | dano em heróis | dano em objetivos | cura)");
+    let mut players: Vec<&Player> = m.players.iter().collect();
+    players.sort_by_key(|p| (p.team, p.lane));
+    for p in players {
+        let marker = if p.slot == me.slot { " <== JOGADOR" } else { "" };
+        let _ = writeln!(
+            s,
+            "{} | {} | lane {} | {}/{}/{} | {} | {} | {} | {} | {}{}",
+            p.hero,
+            team_label(p.team),
+            p.lane,
+            p.stats.kills,
+            p.stats.deaths,
+            p.stats.assists,
+            p.stats.net_worth,
+            p.stats.last_hits,
+            p.stats.hero_damage,
+            p.stats.objective_damage,
+            p.stats.hero_healing,
+            marker
+        );
+    }
+
+    let c = &r.compare;
+    let _ = writeln!(
+        s,
+        "\n# Comparação\nSouls/min: {:.0} (média da partida {:.0}, #{} de {})\n\
+         Participação em kills: {:.0}%\nMortes: {} (média {:.1}), tempo morto ~{:.0}%\n\
+         Dano em heróis: {} (média {:.0})\nDano em objetivos: {} (média do time {:.0})",
+        c.souls_per_min,
+        c.lobby_souls_per_min,
+        c.souls_rank,
+        m.players.len(),
+        c.kill_participation * 100.0,
+        c.deaths,
+        c.lobby_deaths,
+        c.time_dead_pct * 100.0,
+        c.hero_damage,
+        c.lobby_hero_damage,
+        c.objective_damage,
+        c.team_objective_damage,
+    );
+    if let (Some(nw), Some(lh)) = (c.lane_nw_diff_10, c.lane_lh_diff_10) {
+        let _ = writeln!(s, "Aos 10:00 contra a lane: souls {nw:+}, last hits {lh:+}");
+    }
+
+    let _ = writeln!(s, "\n# Evolução do jogador (a cada 2 min: tempo | souls | souls guardadas | last hits | K/D/A | nível | diferença de souls vs lane)");
+    for sample in me.samples.iter().filter(|x| (x.t as u32) % 120 < SAMPLE_EVERY_S as u32) {
+        let diff = r
+            .lane_nw_diff
+            .iter()
+            .find(|(t, _)| (*t - sample.t).abs() < 1.0)
+            .map_or_else(|| "?".into(), |(_, d)| format!("{d:+}"));
+        let st = &sample.stats;
+        let _ = writeln!(
+            s,
+            "{} | {} | {} | {} | {}/{}/{} | {} | {}{}",
+            fmt_time(sample.t),
+            st.net_worth,
+            st.gold_unspent,
+            st.last_hits,
+            st.kills,
+            st.deaths,
+            st.assists,
+            st.level,
+            diff,
+            if sample.alive { "" } else { " (morto)" }
+        );
+    }
+
+    let _ = writeln!(s, "\n# Mortes do jogador (tempo | matador | assistências | aliados perto | inimigos perto | aliado mais próximo | local | tags | habilidades prontas ao morrer | usou nos 10s antes)");
+    for d in &r.deaths {
+        let _ = writeln!(
+            s,
+            "{} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
+            fmt_time(d.t),
+            d.killer.as_deref().unwrap_or("não-herói (tropa/torre)"),
+            if d.assisters.is_empty() { "-".into() } else { d.assisters.join(", ") },
+            d.allies_near,
+            d.enemies_near,
+            d.nearest_ally
+                .map_or_else(|| "nenhum vivo".into(), |x| format!("{:.0}m", x * 0.0254)),
+            d.side.label(),
+            d.tags.join(", "),
+            if d.ready.is_empty() {
+                "nenhuma".into()
+            } else {
+                d.ready.iter().map(ready_label).collect::<Vec<_>>().join(", ")
+            },
+            if d.used_before.is_empty() { "nada".into() } else { d.used_before.join(", ") },
+        );
+    }
+
+    let _ = writeln!(s, "\n# Kills do jogador (tempo | vítima | local)");
+    for k in m.kills.iter().filter(|k| k.attacker == Some(me.slot)) {
+        let victim = m.player(k.victim).map_or("?", |p| p.hero.as_str());
+        let _ = writeln!(
+            s,
+            "{} | {} | {}",
+            fmt_time(k.t),
+            victim,
+            side_of(m, me.team, k.pos).label()
+        );
+    }
+
+    let _ = writeln!(s, "\n# Compras do jogador (tempo | item)");
+    for b in &me.purchases {
+        let _ = writeln!(
+            s,
+            "{} | {}{}",
+            fmt_time(b.t),
+            b.item,
+            if b.sold { " (VENDIDO)" } else { "" }
+        );
+    }
+
+    let _ = writeln!(s, "\n# Objetivos destruídos (tempo | time que perdeu)");
+    for o in &m.objectives {
+        let owner = if o.team == TEAM_AMBER || o.team == TEAM_SAPPHIRE { team_label(o.team) } else { "neutro (Mid Boss)" };
+        let _ = writeln!(s, "{} | {}", fmt_time(o.t), owner);
+    }
+
+    build_sections(&mut s, m, me, extras);
+
+    let _ = writeln!(s, "\n# Alertas automáticos (heurísticas já calculadas)");
+    for f in &r.findings {
+        let sev = match f.severity {
+            Severity::High => "ALTO",
+            Severity::Medium => "MÉDIO",
+            Severity::Low => "BAIXO",
+            Severity::Good => "BOM",
+        };
+        let _ = writeln!(s, "[{sev}] {}: {}", f.title, f.detail);
+    }
+
+    let _ = writeln!(
+        s,
+        "\nAnalise o desempenho de {} ({}) seguindo o formato pedido.",
+        me.name, me.hero
+    );
+    s
+}
+
+fn kind_label(kind: AbilityKind) -> &'static str {
+    match kind {
+        AbilityKind::Ability => "habilidade",
+        AbilityKind::Ultimate => "ult",
+        AbilityKind::Item => "item ativo",
+    }
+}
+
+fn ready_label(r: &ReadyAbility) -> String {
+    match r.kind {
+        AbilityKind::Ability => r.name.clone(),
+        kind => format!("{} ({})", r.name, kind_label(kind)),
+    }
+}
+
+fn item_line(catalog: Option<&Catalog>, id: u32, fallback: &str) -> String {
+    let Some(item) = catalog.and_then(|c| c.items.get(&id)) else {
+        return fallback.to_string();
+    };
+    let mut meta = Vec::new();
+    if let Some(slot) = &item.slot {
+        meta.push(slot.clone());
+    }
+    if let Some(tier) = item.tier {
+        meta.push(format!("T{tier}"));
+    }
+    if let Some(cost) = item.cost {
+        meta.push(cost.to_string());
+    }
+    if item.active {
+        meta.push("ativo".into());
+    }
+    format!("{} ({}): {}", item.name, meta.join(", "), item.summary)
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        format!("{}…", s.chars().take(max).collect::<String>())
+    }
+}
+
+fn build_sections(s: &mut String, m: &Match, me: &Player, extras: Extras) {
+    let catalog = extras.catalog;
+    let hero_info = |p: &Player| -> String {
+        catalog
+            .and_then(|c| c.heroes.get(&p.hero_id))
+            .map(|h| {
+                let mut info = h.hero_type.clone().unwrap_or_default();
+                if !h.tags.is_empty() {
+                    info = format!("{info} [{}]", h.tags.join(", "));
+                }
+                info
+            })
+            .unwrap_or_default()
+    };
+
+    let _ = writeln!(s, "\n# Builds finais (herói | time | lane | estilo | itens no fim da partida)");
+    let mut players: Vec<&Player> = m.players.iter().collect();
+    players.sort_by_key(|p| (p.team != me.team, p.lane));
+    for p in players {
+        let items: Vec<&str> = p.items.iter().map(|i| i.name.as_str()).collect();
+        let _ = writeln!(
+            s,
+            "{} | {} | lane {} | {} | {}{}",
+            p.hero,
+            if p.team == me.team { "aliado" } else { "INIMIGO" },
+            p.lane,
+            hero_info(p),
+            items.join(", "),
+            if p.slot == me.slot { "  <== JOGADOR" } else { "" }
+        );
+    }
+
+    let _ = writeln!(s, "\n# Itens que o jogador comprou (efeitos)");
+    let mut seen = Vec::new();
+    for b in &me.purchases {
+        if b.sold || seen.contains(&b.item_id) {
+            continue;
+        }
+        seen.push(b.item_id);
+        let _ = writeln!(s, "{} — comprado em {}", item_line(catalog, b.item_id, &b.item), fmt_time(b.t));
+    }
+
+    if !extras.item_stats.is_empty() {
+        let _ = writeln!(
+            s,
+            "\n# Winrate dos itens com {} (partidas públicas dos últimos 30 dias: item | slot | tier | winrate | partidas | compra média)",
+            me.hero
+        );
+        let mut stats: Vec<&ItemStat> = extras
+            .item_stats
+            .iter()
+            .filter(|st| {
+                catalog
+                    .and_then(|c| c.items.get(&st.item_id))
+                    .is_some_and(|i| i.kind == "upgrade")
+            })
+            .collect();
+        stats.sort_by(|a, b| b.matches.cmp(&a.matches));
+        let bought: Vec<u32> = me.purchases.iter().map(|b| b.item_id).collect();
+        for (i, st) in stats.iter().enumerate() {
+            let mine = bought.contains(&st.item_id);
+            if i >= 40 && !mine {
+                continue;
+            }
+            let Some(item) = catalog.and_then(|c| c.items.get(&st.item_id)) else {
+                continue;
+            };
+            let _ = writeln!(
+                s,
+                "{} | {} | T{} | {:.1}% | {} | {}{}",
+                item.name,
+                item.slot.as_deref().unwrap_or("?"),
+                item.tier.unwrap_or(0),
+                st.win_rate() * 100.0,
+                st.matches,
+                fmt_time(st.avg_buy_time_s),
+                if mine { " | COMPROU" } else { "" }
+            );
+        }
+    }
+
+    if let Some(c) = catalog {
+        let _ = writeln!(s, "\n# Loja (itens disponíveis: nome (slot, tier, custo, ativo): efeito)");
+        let mut shop: Vec<_> = c
+            .items
+            .values()
+            .filter(|i| i.kind == "upgrade" && i.shopable)
+            .collect();
+        shop.sort_by_key(|i| (i.slot.clone(), i.tier, i.cost));
+        for item in shop {
+            let _ = writeln!(s, "{}", truncate(&item_line(Some(c), item.id, &item.name), 160));
+        }
+    }
+}

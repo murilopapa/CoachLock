@@ -1,0 +1,622 @@
+// No console window on Windows, in dev builds too.
+#![windows_subsystem = "windows"]
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use lockcoach_core::analysis::{self, Report};
+use lockcoach_core::assets::{self, Catalog, ItemStat};
+use lockcoach_core::llm::{self, Provider};
+use lockcoach_core::locate::{self, DemoFile};
+use lockcoach_core::{Match, prompt};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+/// Bump when the parsed `Match` shape changes, so old caches are ignored.
+const CACHE_VERSION: u32 = 3;
+const KEYRING_SERVICE: &str = "lockcoach";
+/// Hero/item data and win rates are refreshed once a day.
+const ASSET_TTL_S: u64 = 24 * 3600;
+const WIN_RATE_WINDOW_S: u64 = 30 * 24 * 3600;
+
+type CmdResult<T> = Result<T, String>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    provider: Provider,
+    /// Chosen model per provider key name.
+    models: HashMap<String, String>,
+    /// Extra replay folders picked by the user.
+    extra_dirs: Vec<PathBuf>,
+    /// Overrides the Steam account detected from the local Steam install.
+    steam_id: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            provider: Provider::Gemini,
+            models: HashMap::new(),
+            extra_dirs: Vec::new(),
+            steam_id: None,
+        }
+    }
+}
+
+/// What the replay list shows for a match, for the local player.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Summary {
+    /// False when the local player is not in this match.
+    found: bool,
+    hero: String,
+    hero_id: i64,
+    won: Option<bool>,
+    kills: i64,
+    deaths: i64,
+    assists: i64,
+    net_worth: i64,
+    duration_s: f32,
+    /// Set when the replay could not be parsed; it is not retried.
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct AppState {
+    matches: Mutex<HashMap<PathBuf, Arc<Match>>>,
+    settings: Mutex<Settings>,
+    /// Keyed by `cache_key`, persisted in `summaries.json`.
+    summaries: Mutex<HashMap<String, Summary>>,
+    preloading: AtomicBool,
+    catalog: Mutex<Option<Arc<Catalog>>>,
+    item_stats: Mutex<HashMap<i64, Arc<Vec<ItemStat>>>>,
+}
+
+#[derive(Serialize)]
+struct DemoEntry {
+    #[serde(flatten)]
+    demo: DemoFile,
+    summary: Option<Summary>,
+}
+
+#[derive(Serialize)]
+struct Scan {
+    dirs: Vec<PathBuf>,
+    demos: Vec<DemoEntry>,
+    steam_id: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+struct Progress {
+    path: PathBuf,
+    p: f32,
+}
+
+#[derive(Serialize, Clone)]
+struct SummaryEvent {
+    path: PathBuf,
+    summary: Summary,
+}
+
+#[derive(Serialize)]
+struct KeyStatus {
+    anthropic: bool,
+    openai: bool,
+    gemini: bool,
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn config_path(app: &AppHandle) -> CmdResult<PathBuf> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("settings.json"))
+}
+
+fn cache_root(app: &AppHandle) -> CmdResult<PathBuf> {
+    let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+fn cache_dir(app: &AppHandle) -> CmdResult<PathBuf> {
+    let dir = cache_root(app)?.join("matches");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+/// Cache key that changes when the replay file changes.
+fn cache_key(path: &Path) -> CmdResult<String> {
+    let meta = fs::metadata(path).map_err(|e| format!("replay não encontrado: {e}"))?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    let stem = path
+        .file_stem()
+        .map_or_else(|| "demo".into(), |s| s.to_string_lossy().into_owned());
+    Ok(format!("{stem}-{}-{modified}-v{CACHE_VERSION}", meta.len()))
+}
+
+fn entry(provider: Provider) -> CmdResult<keyring::Entry> {
+    keyring::Entry::new(KEYRING_SERVICE, provider.key_name()).map_err(|e| e.to_string())
+}
+
+fn api_key(provider: Provider) -> Option<String> {
+    entry(provider)
+        .ok()?
+        .get_password()
+        .ok()
+        .filter(|k| !k.is_empty())
+}
+
+fn steam_id(state: &AppState) -> Option<u64> {
+    let override_id = state.settings.lock().unwrap().steam_id.clone();
+    override_id
+        .and_then(|s| s.trim().parse().ok())
+        .or_else(locate::local_steam_id)
+}
+
+fn replay_dirs(state: &AppState) -> Vec<PathBuf> {
+    let mut dirs = locate::replay_dirs();
+    for dir in &state.settings.lock().unwrap().extra_dirs {
+        locate::push_unique_dir(&mut dirs, dir.clone());
+    }
+    dirs
+}
+
+// ---------- Parsing, caching and the background preloader ----------
+
+/// Parsed match from the disk cache, or parse it now (blocking) and cache it.
+fn parse_cached(app: &AppHandle, path: &Path) -> CmdResult<Match> {
+    let cache_file = cache_dir(app)?.join(format!("{}.json", cache_key(path)?));
+    if let Some(m) = fs::read(&cache_file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Match>(&bytes).ok())
+    {
+        return Ok(m);
+    }
+    let m = lockcoach_core::parse_demo(path, |p| {
+        let _ = app.emit(
+            "parse-progress",
+            Progress {
+                path: path.to_path_buf(),
+                p,
+            },
+        );
+    })
+    .map_err(|e| e.to_string())?;
+    if let Ok(json) = serde_json::to_vec(&m) {
+        let _ = fs::write(&cache_file, json);
+    }
+    Ok(m)
+}
+
+fn summarize(m: &Match, steam: Option<u64>) -> Summary {
+    let me = steam.and_then(|id| m.player_by_steam(id));
+    Summary {
+        found: me.is_some(),
+        hero: me.map(|p| p.hero.clone()).unwrap_or_default(),
+        hero_id: me.map_or(0, |p| p.hero_id),
+        won: me.and_then(|p| m.winner_team.map(|w| w == p.team)),
+        kills: me.map_or(0, |p| p.stats.kills),
+        deaths: me.map_or(0, |p| p.stats.deaths),
+        assists: me.map_or(0, |p| p.stats.assists),
+        net_worth: me.map_or(0, |p| p.stats.net_worth),
+        duration_s: m.duration_s,
+        error: None,
+    }
+}
+
+fn save_summaries(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let json = serde_json::to_vec(&*state.summaries.lock().unwrap());
+    if let (Ok(json), Ok(root)) = (json, cache_root(app)) {
+        let _ = fs::write(root.join("summaries.json"), json);
+    }
+}
+
+fn load_summaries(app: &AppHandle) -> HashMap<String, Summary> {
+    cache_root(app)
+        .ok()
+        .and_then(|root| fs::read(root.join("summaries.json")).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn record_summary(app: &AppHandle, path: &Path, summary: Summary) {
+    let Ok(key) = cache_key(path) else {
+        return;
+    };
+    let state = app.state::<AppState>();
+    state.summaries.lock().unwrap().insert(key, summary.clone());
+    save_summaries(app);
+    let _ = app.emit(
+        "summary",
+        SummaryEvent {
+            path: path.to_path_buf(),
+            summary,
+        },
+    );
+}
+
+/// Parse every replay that has no summary yet, one at a time, in the background.
+fn start_preload(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.preloading.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let state = app.state::<AppState>();
+        let demos = locate::list_demos(&replay_dirs(&state));
+        let steam = steam_id(&state);
+        for demo in demos {
+            let Ok(key) = cache_key(&demo.path) else {
+                continue;
+            };
+            if state.summaries.lock().unwrap().contains_key(&key) {
+                continue;
+            }
+            let summary = match parse_cached(&app, &demo.path) {
+                Ok(m) => summarize(&m, steam),
+                Err(e) => Summary {
+                    found: false,
+                    hero: String::new(),
+                    hero_id: 0,
+                    won: None,
+                    kills: 0,
+                    deaths: 0,
+                    assists: 0,
+                    net_worth: 0,
+                    duration_s: 0.0,
+                    error: Some(e),
+                },
+            };
+            record_summary(&app, &demo.path, summary);
+        }
+        state.preloading.store(false, Ordering::SeqCst);
+    });
+}
+
+#[tauri::command]
+fn scan(app: AppHandle, state: State<AppState>) -> Scan {
+    let dirs = replay_dirs(&state);
+    let summaries = state.summaries.lock().unwrap().clone();
+    let demos = locate::list_demos(&dirs)
+        .into_iter()
+        .map(|demo| DemoEntry {
+            summary: cache_key(&demo.path)
+                .ok()
+                .and_then(|k| summaries.get(&k).cloned()),
+            demo,
+        })
+        .collect();
+    start_preload(&app);
+    Scan {
+        demos,
+        dirs,
+        steam_id: steam_id(&state).map(|id| id.to_string()),
+    }
+}
+
+#[tauri::command]
+async fn load_match(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: PathBuf,
+) -> CmdResult<Arc<Match>> {
+    if let Some(m) = state.matches.lock().unwrap().get(&path) {
+        return Ok(m.clone());
+    }
+    let parse_app = app.clone();
+    let parse_path = path.clone();
+    let m = tauri::async_runtime::spawn_blocking(move || parse_cached(&parse_app, &parse_path))
+        .await
+        .map_err(|e| e.to_string())??;
+    let has_summary = cache_key(&path)
+        .is_ok_and(|k| state.summaries.lock().unwrap().contains_key(&k));
+    if !has_summary {
+        record_summary(&app, &path, summarize(&m, steam_id(&state)));
+    }
+    let m = Arc::new(m);
+    state.matches.lock().unwrap().insert(path, m.clone());
+    Ok(m)
+}
+
+fn cached_match(state: &AppState, path: &Path) -> CmdResult<Arc<Match>> {
+    state
+        .matches
+        .lock()
+        .unwrap()
+        .get(path)
+        .cloned()
+        .ok_or_else(|| "partida ainda não carregada".to_string())
+}
+
+#[tauri::command]
+fn analyze(state: State<AppState>, path: PathBuf, slot: i32) -> CmdResult<Report> {
+    let m = cached_match(&state, &path)?;
+    analysis::analyze(&m, slot).ok_or_else(|| "jogador não encontrado na partida".into())
+}
+
+// ---------- Hero/item assets and win rates ----------
+
+fn read_fresh<T: for<'de> Deserialize<'de>>(file: &Path, max_age_s: u64) -> Option<(T, bool)> {
+    let meta = fs::metadata(file).ok()?;
+    let age = meta
+        .modified()
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .map_or(u64::MAX, |d| d.as_secs());
+    let value = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
+    Some((value, age <= max_age_s))
+}
+
+async fn catalog(app: &AppHandle) -> CmdResult<Arc<Catalog>> {
+    let state = app.state::<AppState>();
+    if let Some(c) = state.catalog.lock().unwrap().clone() {
+        return Ok(c);
+    }
+    let file = cache_root(app)?.join("catalog-v2.json");
+    let disk = read_fresh::<Catalog>(&file, ASSET_TTL_S);
+    let catalog = match disk {
+        Some((c, true)) => c,
+        stale => match assets::fetch_catalog(now_unix()).await {
+            Ok(c) => {
+                if let Ok(json) = serde_json::to_vec(&c) {
+                    let _ = fs::write(&file, json);
+                }
+                c
+            }
+            Err(e) => stale.map(|(c, _)| c).ok_or_else(|| e.to_string())?,
+        },
+    };
+    let catalog = Arc::new(catalog);
+    *state.catalog.lock().unwrap() = Some(catalog.clone());
+    Ok(catalog)
+}
+
+async fn hero_item_stats(app: &AppHandle, hero_id: i64) -> CmdResult<Arc<Vec<ItemStat>>> {
+    let state = app.state::<AppState>();
+    if let Some(s) = state.item_stats.lock().unwrap().get(&hero_id).cloned() {
+        return Ok(s);
+    }
+    let file = cache_root(app)?.join(format!("itemstats-{hero_id}.json"));
+    let stats = match read_fresh::<Vec<ItemStat>>(&file, ASSET_TTL_S) {
+        Some((s, true)) => s,
+        stale => match assets::fetch_item_stats(hero_id, now_unix() - WIN_RATE_WINDOW_S).await {
+            Ok(s) => {
+                if let Ok(json) = serde_json::to_vec(&s) {
+                    let _ = fs::write(&file, json);
+                }
+                s
+            }
+            Err(e) => stale.map(|(s, _)| s).ok_or_else(|| e.to_string())?,
+        },
+    };
+    let stats = Arc::new(stats);
+    state
+        .item_stats
+        .lock()
+        .unwrap()
+        .insert(hero_id, stats.clone());
+    Ok(stats)
+}
+
+#[tauri::command]
+async fn get_catalog(app: AppHandle) -> CmdResult<Arc<Catalog>> {
+    catalog(&app).await
+}
+
+#[tauri::command]
+async fn item_stats(app: AppHandle, hero_id: i64) -> CmdResult<Arc<Vec<ItemStat>>> {
+    hero_item_stats(&app, hero_id).await
+}
+
+/// The coaching prompt, with item data and win rates when available.
+async fn coaching_prompt(app: &AppHandle, m: &Match, report: &Report) -> String {
+    let catalog = catalog(app).await.ok();
+    let hero_id = m.player(report.slot).map_or(0, |p| p.hero_id);
+    let stats = hero_item_stats(app, hero_id).await.ok();
+    let extras = prompt::Extras {
+        catalog: catalog.as_deref(),
+        item_stats: stats.as_deref().map_or(&[], Vec::as_slice),
+    };
+    prompt::build(m, report, extras)
+}
+
+// ---------- AI coaching ----------
+
+#[derive(Serialize)]
+struct Coaching {
+    text: String,
+    provider: Provider,
+    model: String,
+    cached: bool,
+}
+
+#[tauri::command]
+async fn coach(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: PathBuf,
+    slot: i32,
+    force: bool,
+) -> CmdResult<Coaching> {
+    let m = cached_match(&state, &path)?;
+    let report = analysis::analyze(&m, slot).ok_or("jogador não encontrado na partida")?;
+    let (provider, model) = {
+        let s = state.settings.lock().unwrap();
+        let model = s
+            .models
+            .get(s.provider.key_name())
+            .cloned()
+            .unwrap_or_else(|| s.provider.fallback_model().to_string());
+        (s.provider, model)
+    };
+    let key = api_key(provider).ok_or_else(|| {
+        format!(
+            "Nenhuma API key de {} salva. Abra as Configurações e cole a sua.",
+            provider.key_name()
+        )
+    })?;
+
+    let safe_model: String = model
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
+        .collect();
+    let cache_file = cache_dir(&app)?.join(format!(
+        "{}-p{slot}-{}-{safe_model}-c2.md",
+        cache_key(&path)?,
+        provider.key_name()
+    ));
+    if !force && let Ok(text) = fs::read_to_string(&cache_file) {
+        return Ok(Coaching {
+            text,
+            provider,
+            model,
+            cached: true,
+        });
+    }
+
+    let user = coaching_prompt(&app, &m, &report).await;
+    let text = llm::complete(provider, &key, &model, prompt::SYSTEM, &user)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = fs::write(&cache_file, &text);
+    Ok(Coaching {
+        text,
+        provider,
+        model,
+        cached: false,
+    })
+}
+
+#[tauri::command]
+async fn prompt_preview(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: PathBuf,
+    slot: i32,
+) -> CmdResult<String> {
+    let m = cached_match(&state, &path)?;
+    let report = analysis::analyze(&m, slot).ok_or("jogador não encontrado na partida")?;
+    let user = coaching_prompt(&app, &m, &report).await;
+    Ok(format!("{}\n\n---\n\n{user}", prompt::SYSTEM))
+}
+
+/// Debug builds only: replay to open at startup, from `LOCKCOACH_AUTOLOAD`.
+#[tauri::command]
+fn debug_autoload() -> Option<String> {
+    if cfg!(debug_assertions) {
+        std::env::var("LOCKCOACH_AUTOLOAD").ok()
+    } else {
+        None
+    }
+}
+
+// ---------- Settings and API keys ----------
+
+#[tauri::command]
+fn get_settings(state: State<AppState>) -> Settings {
+    state.settings.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn save_settings(app: AppHandle, state: State<AppState>, settings: Settings) -> CmdResult<()> {
+    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    fs::write(config_path(&app)?, json).map_err(|e| e.to_string())?;
+    *state.settings.lock().unwrap() = settings;
+    Ok(())
+}
+
+#[tauri::command]
+fn set_api_key(provider: Provider, key: String) -> CmdResult<()> {
+    let entry = entry(provider)?;
+    let key = key.trim();
+    if key.is_empty() {
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    } else {
+        entry.set_password(key).map_err(|e| e.to_string())
+    }
+}
+
+#[tauri::command]
+fn key_status() -> KeyStatus {
+    KeyStatus {
+        anthropic: api_key(Provider::Anthropic).is_some(),
+        openai: api_key(Provider::OpenAI).is_some(),
+        gemini: api_key(Provider::Gemini).is_some(),
+    }
+}
+
+/// Send a tiny prompt to check that the saved key works with `model`.
+#[tauri::command]
+async fn test_model(provider: Provider, model: String) -> CmdResult<String> {
+    let key = api_key(provider).ok_or("salve a API key primeiro")?;
+    let started = std::time::Instant::now();
+    llm::complete(provider, &key, &model, "Responda em uma palavra.", "Responda só: ok")
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(format!("{model} funcionou ({:.1}s)", started.elapsed().as_secs_f32()))
+}
+
+#[tauri::command]
+async fn list_models(provider: Provider) -> CmdResult<Vec<String>> {
+    let key = api_key(provider).ok_or("salve a API key primeiro")?;
+    llm::list_models(provider, &key)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn load_settings(app: &AppHandle) -> Settings {
+    config_path(app)
+        .ok()
+        .and_then(|p| fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(AppState::default())
+        .setup(|app| {
+            let handle = app.handle();
+            let state = app.state::<AppState>();
+            *state.settings.lock().unwrap() = load_settings(handle);
+            *state.summaries.lock().unwrap() = load_summaries(handle);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            scan,
+            load_match,
+            analyze,
+            get_catalog,
+            item_stats,
+            coach,
+            prompt_preview,
+            debug_autoload,
+            get_settings,
+            save_settings,
+            set_api_key,
+            key_status,
+            list_models,
+            test_model,
+        ])
+        .run(tauri::generate_context!())
+        .expect("falha ao iniciar o app");
+}
