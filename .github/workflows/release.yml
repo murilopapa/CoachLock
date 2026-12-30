@@ -1,0 +1,55 @@
+# Every push to master builds the Windows installer and publishes it as a
+# GitHub release named after the version in app/src-tauri/tauri.conf.json.
+# Pushing the same version again replaces the installer in that release.
+name: Release
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build installer
+        working-directory: app/src-tauri
+        run: npx --yes @tauri-apps/cli@2.13.1 build --ci
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CoachLock-windows-installer
+          path: target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p "require('./app/src-tauri/tauri.conf.json').version")
+          tag="v$version"
+          installer=$(ls target/release/bundle/nsis/*.exe)
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" "$installer" --clobber
+          else
+            gh release create "$tag" "$installer" --target "$GITHUB_SHA" \
+              --title "CoachLock $version" --generate-notes
+          fi

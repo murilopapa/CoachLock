@@ -245,3 +245,61 @@ td.tier.weapon { color: var(--weapon); }
 td.tier.vitality { color: var(--vitality); }
 td.tier.spirit { color: var(--spirit); }
 .coach-body hr { border: 0; border-top: 1px solid var(--border); margin: 1rem 0; }
+
+/* Clickable game times and moments */
+.t-link { color: var(--amber); cursor: pointer; text-decoration: none; white-space: nowrap; font-weight: 600; }
+.t-link:hover { text-decoration: underline; }
+.clickable { cursor: pointer; }
+
+/* Typed coach review */
+.rv-summary { font-size: 15px; }
+.coach-body h3.good-h { color: var(--good); }
+.coach-body h3.bad-h { color: var(--bad); }
+.rv-list { display: grid; gap: 8px; }
+.rv-item, .rv-swap { background: var(--panel-2); border-radius: 8px; padding: 10px 14px; border-left: 3px solid var(--border); }
+.rv-item.good { border-color: var(--good); }
+.rv-item.bad { border-color: var(--bad); }
+.rv-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.rv-item p { margin: .3rem 0 0; }
+.rv-label { color: var(--muted); font-weight: 600; margin-right: 4px; }
+.rv-n { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--bad); color: #fff; font-size: 12px; margin-right: 8px; }
+.btn.play { background: transparent; color: var(--amber); border: 1px solid var(--amber); white-space: nowrap; }
+.btn.play:hover { background: rgba(232, 163, 61, .12); }
+.item-chip { display: inline-flex; align-items: center; font-weight: 600; margin: 2px 10px 2px 0; }
+.swap-items { display: inline-flex; align-items: center; flex-wrap: wrap; }
+.swap-items .arrow { color: var(--muted); margin: 0 10px 0 0; }
+.rv-phases { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+.rv-phase { background: var(--panel-2); border-radius: 8px; padding: 10px 14px; }
+.rv-phase h4 { margin: 0 0 6px; color: var(--amber); }
+.phase-items { display: flex; flex-wrap: wrap; margin-bottom: 6px; }
+.rv-focus { margin-top: 14px; padding: 12px 14px; border-radius: 8px; background: rgba(232, 163, 61, .1); border: 1px solid var(--amber); }
+.rv-focus .rv-label { display: block; color: var(--amber); text-transform: uppercase; font-size: 12px; letter-spacing: .04em; }
+
+/* Minimap playback */
+.dialog.replay { width: min(1180px, 96vw); max-height: 94vh; padding: 16px 18px; }
+.rp-head { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; }
+.rp-head h2 { margin: 0 0 4px; font-size: 1.15rem; }
+.rp-note { color: var(--muted); font-size: 13px; max-height: 5.5em; overflow: auto; }
+.rp-note p { margin: 0 0 2px; }
+.rp-note .t-link { pointer-events: none; color: inherit; }
+.rp-body { display: grid; grid-template-columns: 1fr 280px; gap: 14px; margin-top: 10px; }
+.rp-stage { background: #0b0a09; border-radius: 10px; overflow: hidden; aspect-ratio: 1; max-height: 68vh; justify-self: center; width: 100%; }
+.rp-stage svg { width: 100%; height: 100%; display: block; }
+.rp-side { display: flex; flex-direction: column; min-height: 0; max-height: 68vh; }
+.rp-side h4 { margin: 0 0 6px; }
+.rp-events { list-style: none; margin: 0; padding: 0; overflow: auto; flex: 1; font-size: 13px; }
+.rp-events li { padding: 4px 8px; border-radius: 6px; cursor: pointer; opacity: .55; border-left: 3px solid transparent; }
+.rp-events li:hover { background: var(--panel-2); }
+.rp-events li.past { opacity: 1; }
+.rp-events li.now { background: var(--panel-2); }
+.rp-events li.kill { border-color: var(--muted); }
+.rp-events li.my-kill { border-color: var(--good); }
+.rp-events li.my-death { border-color: var(--bad); }
+.rp-events li.cast.ultimate { color: var(--ult); }
+.rp-events li.buy { color: var(--muted); }
+.rp-t { display: inline-block; width: 40px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.rp-controls { display: flex; align-items: center; gap: 12px; margin-top: 12px; flex-wrap: wrap; }
+.rp-controls label { white-space: nowrap; }
+.rp-controls input[type=range] { flex: 1; min-width: 200px; accent-color: var(--amber); }
+.rp-clock { font-variant-numeric: tabular-nums; min-width: 110px; }
+@media (max-width: 900px) { .rp-body { grid-template-columns: 1fr; } .rp-side { max-height: 30vh; } }

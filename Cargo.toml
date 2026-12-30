@@ -6,5 +6,5 @@ members = ["crates/*", "app/src-tauri"]
 [profile.dev.package."*"]
 opt-level = 3
 
-[profile.dev.package.lockcoach-core]
+[profile.dev.package.coachlock-core]
 opt-level = 3

@@ -161,6 +161,11 @@ pub struct TrackPoint {
     pub x: f32,
     pub y: f32,
     pub z: f32,
+    /// Current and max health; 0 in caches from before they were tracked.
+    #[serde(default)]
+    pub hp: i32,
+    #[serde(default)]
+    pub hp_max: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,7 +199,7 @@ pub struct Objective {
 }
 
 pub const SAMPLE_EVERY_S: f32 = 30.0;
-pub const TRACK_EVERY_S: f32 = 2.0;
+pub const TRACK_EVERY_S: f32 = 1.0;
 /// Radius used for "nearby" checks around a death, in Hammer units.
 pub const NEAR_RADIUS: f32 = 2000.0;
 

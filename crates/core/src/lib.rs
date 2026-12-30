@@ -8,6 +8,7 @@ pub mod locate;
 pub mod model;
 pub mod parse;
 pub mod prompt;
+pub mod review;
 
 pub use model::Match;
 pub use parse::{ParseError, parse_demo};

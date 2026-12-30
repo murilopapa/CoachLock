@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>LockCoach</title>
+  <title>CoachLock</title>
   <link rel="stylesheet" href="style.css">
   <script type="module" src="app.js"></script>
 </head>
@@ -11,7 +11,7 @@
   <header class="topbar">
     <div class="brand">
       <svg viewBox="0 0 512 512" aria-hidden="true"><circle cx="256" cy="256" r="150" fill="none" stroke="currentColor" stroke-width="44"/><rect x="234" y="60" width="44" height="130" rx="22" fill="currentColor"/><rect x="234" y="322" width="44" height="130" rx="22" fill="var(--sapphire)"/></svg>
-      <span>LockCoach</span>
+      <span>CoachLock</span>
     </div>
     <div class="topbar-right">
       <span id="ai-chip" class="chip">IA: não configurada</span>
@@ -35,7 +35,7 @@
     <main id="main" class="main">
       <section id="empty" class="empty">
         <h1>Escolhe um replay</h1>
-        <p class="muted">O LockCoach procura os <code>.dem</code> na pasta do Deadlock. Pra baixar um replay, assiste ele uma vez pelo jogo.</p>
+        <p class="muted">O CoachLock procura os <code>.dem</code> na pasta do Deadlock. Pra baixar um replay, assiste ele uma vez pelo jogo.</p>
       </section>
 
       <section id="loading" class="empty hidden">
@@ -92,6 +92,8 @@
       </div>
     </form>
   </dialog>
+
+  <dialog id="replay-dialog" class="dialog replay"></dialog>
 
   <dialog id="prompt-dialog" class="dialog wide">
     <form method="dialog">

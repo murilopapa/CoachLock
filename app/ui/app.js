@@ -1,4 +1,5 @@
-import { renderMarkdown } from "./md.js";
+import { inline, renderMarkdown } from "./md.js";
+import { openReplay } from "./replay.js";
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -399,13 +400,13 @@ function coachCard() {
   const p = state.settings?.provider;
   const hasKey = state.keys?.[p];
   const label = `${PROVIDER_LABEL[p] ?? "IA"}${state.settings?.models[p] ? ` · ${esc(state.settings.models[p])}` : ""}`;
-  let body = `<p class="muted">A IA recebe a partida (stats, mortes com contexto, habilidades, builds de todo mundo, efeitos e winrate dos itens) e devolve os erros principais, as trocas de item que faria e uma build sugerida. O resultado fica salvo, então abrir de novo não gasta créditos.</p>`;
+  let body = `<p class="muted">A IA recebe a partida (stats, mortes com contexto, habilidades, builds de todo mundo, efeitos e winrate dos itens) e devolve o que foi bem, os erros principais, as trocas de item que faria e uma build sugerida. Cada ponto com minuto tem um botão que mostra o lance no minimapa. O resultado fica salvo, então abrir de novo não gasta créditos.</p>`;
   if (!hasKey) {
     body = `<p class="muted">Pra usar o coach com IA, salve uma API key (Claude, GPT ou Gemini) nas Configurações. Os alertas abaixo funcionam sem IA.</p>`;
   }
   if (c?.loading) body = `<p><span class="spinner"></span> Analisando com ${label}… isso leva uns 20-60s.</p>`;
   if (c?.error) body = `<p class="coach-error">${esc(c.error)}</p>`;
-  if (c?.text) body = `<div class="coach-body">${renderMarkdown(c.text)}</div>
+  if (c?.text) body = `<div class="coach-body">${c.review ? reviewHtml(c.review) : renderMarkdown(c.text)}</div>
     <p class="muted tiny">${esc(PROVIDER_LABEL[c.provider])} · ${esc(c.model)}${c.cached ? " · salvo" : ""}</p>`;
   const busy = c?.loading ? "disabled" : "";
   const main = hasKey
@@ -445,13 +446,65 @@ async function runCoach(force) {
   bindCoach();
 }
 
+/// Link that opens the minimap playback of game time `t`.
+const playLink = (t, title) =>
+  `<a class="t-link" data-t="${t}" data-title="${esc(title)}" title="Ver o lance no minimapa">▶ ${fmtTime(t)}</a>`;
+
+let itemIdsByName = null;
+function itemIdByName(name) {
+  if (!itemIdsByName && state.catalog) {
+    itemIdsByName = new Map(Object.values(state.catalog.items).map((it) => [it.name.toLowerCase(), it.id]));
+  }
+  return itemIdsByName?.get(String(name).trim().toLowerCase());
+}
+
+const itemChip = (name) => `<span class="item-chip">${itemIcon(itemIdByName(name), name, "item-ic sm")}${esc(name)}</span>`;
+
+/// The coach's typed review: each point with a time gets a button that replays it.
+function reviewHtml(rv) {
+  const play = (t, title) =>
+    t == null ? "" : `<button class="btn small play" data-t="${t}" data-title="${esc(title)}">▶ Ver lance · ${fmtTime(t)}</button>`;
+  const part = (label, text) => (text ? `<p><span class="rv-label">${label}</span> ${inline(text)}</p>` : "");
+  const good = rv.good
+    .map(
+      (g) => `<div class="rv-item good moment"><div class="rv-top"><b>${inline(g.title)}</b>${play(g.t, g.title)}</div>
+        <div class="moment-body">${inline(g.detail)}</div></div>`
+    )
+    .join("");
+  const mistakes = rv.mistakes
+    .map(
+      (x, i) => `<div class="rv-item bad moment"><div class="rv-top"><b><span class="rv-n">${i + 1}</span>${inline(x.title)}</b>${play(x.t, x.title)}</div>
+        <div class="moment-body">${part("O que houve:", x.what)}${part("Por que pesa:", x.why)}${part("Faça:", x.instead)}</div></div>`
+    )
+    .join("");
+  const swaps = rv.build_swaps
+    .map(
+      (s) => `<div class="rv-swap"><div class="rv-top"><span class="swap-items">${itemChip(s.from)}<span class="arrow">→</span>${itemChip(s.to)}</span>
+        ${s.t != null ? `<span class="muted tiny">compra em ${fmtTime(s.t)}</span>` : ""}</div><div>${inline(s.why)}</div></div>`
+    )
+    .join("");
+  const phaseLabel = { early: "Early", mid: "Mid", late: "Late" };
+  const phases = rv.build_next
+    .map(
+      (p) => `<div class="rv-phase"><h4>${esc(phaseLabel[p.phase?.toLowerCase()] ?? p.phase)}</h4>
+        <div class="phase-items">${p.items.map(itemChip).join("")}</div><div class="muted">${inline(p.why)}</div></div>`
+    )
+    .join("");
+  return `<p class="rv-summary">${inline(rv.summary)}</p>
+    ${good ? `<h3 class="good-h">O que foi bem</h3><div class="rv-list">${good}</div>` : ""}
+    ${mistakes ? `<h3 class="bad-h">Principais erros</h3><div class="rv-list">${mistakes}</div>` : ""}
+    ${swaps ? `<h3>Build: o que trocar</h3><div class="rv-list">${swaps}</div>` : ""}
+    ${phases ? `<h3>Build sugerida pra próxima</h3><div class="rv-phases">${phases}</div>` : ""}
+    ${rv.focus ? `<div class="rv-focus"><span class="rv-label">Foco pra próxima partida</span>${inline(rv.focus)}</div>` : ""}`;
+}
+
 function findingsHtml(findings, empty) {
   if (!findings.length) return `<p class="muted">${empty}</p>`;
   return `<ul class="findings">${findings
     .map(
-      (f) => `<li class="finding ${f.severity}">
-        <div class="ft">${f.severity === "good" ? "" : `<span class="sev ${f.severity}">${SEV_LABEL[f.severity]}</span>`}${esc(f.title)}${f.at != null ? ` <span class="muted">· ${fmtTime(f.at)}</span>` : ""}</div>
-        <div class="fd">${esc(f.detail)}</div></li>`
+      (f) => `<li class="finding moment ${f.severity}">
+        <div class="ft">${f.severity === "good" ? "" : `<span class="sev ${f.severity}">${SEV_LABEL[f.severity]}</span>`}${esc(f.title)}${f.at != null ? ` ${playLink(f.at, f.title)}` : ""}</div>
+        <div class="fd moment-body">${esc(f.detail)}</div></li>`
     )
     .join("")}</ul>`;
 }
@@ -565,7 +618,7 @@ function mapSvg(m, me, r) {
   const deaths = r.deaths
     .map((d, i) => {
       const x = px(d.pos[0]), y = py(d.pos[1]);
-      return `<g><title>Morte ${i + 1} · ${fmtTime(d.t)}${d.killer ? ` · ${esc(d.killer)}` : ""}</title>
+      return `<g class="clickable" data-t="${d.t}" data-title="Morte ${i + 1}"><title>Morte ${i + 1} · ${fmtTime(d.t)}${d.killer ? ` · ${esc(d.killer)}` : ""}</title>
         <circle cx="${x}" cy="${y}" r="9" fill="var(--bad)" stroke="#000" stroke-width="1.2"/>
         <text x="${x}" y="${y + 3.5}" font-size="10" font-weight="700" text-anchor="middle" fill="#fff">${i + 1}</text></g>`;
     })
@@ -604,7 +657,7 @@ function deathsTable(deaths) {
   return `<div class="table-wrap"><table><thead><tr><th>#</th><th>Tempo</th><th>Matador</th><th>Assist.</th><th class="num">Aliados</th><th class="num">Inimigos</th><th>Local</th><th>Prontas ao morrer</th><th>Usou nos 10s antes</th><th>Sinais</th></tr></thead><tbody>
     ${deaths
       .map(
-        (d, i) => `<tr><td>${i + 1}</td><td>${fmtTime(d.t)}</td><td>${d.killer ? who(d.killer) : "tropa/torre"}</td>
+        (d, i) => `<tr><td>${i + 1}</td><td>${playLink(d.t, `Morte ${i + 1}`)}</td><td>${d.killer ? who(d.killer) : "tropa/torre"}</td>
         <td>${d.assisters.map(who).join("<br>") || "—"}</td><td class="num">${d.allies_near}</td><td class="num">${d.enemies_near}</td>
         <td>${{ own: "lado aliado", middle: "meio", enemy: "lado inimigo" }[d.side]}</td>
         <td>${d.ready.map(abilityChip).join("") || `<span class="muted">nenhuma</span>`}</td>
@@ -740,11 +793,37 @@ listen("summary", (ev) => {
   renderList();
 });
 
+// Any element with a game time opens the minimap playback of that moment.
+$("#match").addEventListener("click", (e) => {
+  const el = e.target.closest("[data-t]");
+  if (!el || !state.current?.match) return;
+  e.preventDefault();
+  const body = el.closest(".moment")?.querySelector(".moment-body");
+  openReplay({
+    match: state.current.match,
+    slot: state.current.slot,
+    t: Number(el.dataset.t),
+    catalog: state.catalog,
+    title: el.dataset.title || "Lance",
+    note: body?.innerHTML,
+  });
+});
+
 $("#btn-refresh").onclick = scan;
 $("#btn-add-dir").onclick = addDir;
 bindSettings();
 await refreshAiChip();
 await loadCatalog();
 await scan();
+// Debug builds: COACHLOCK_AUTOLOAD="<replay>[|coach][|t=<seconds>]" opens a replay,
+// its cached AI review and the playback of a moment.
 const autoload = await invoke("debug_autoload");
-if (autoload) openDemo(autoload);
+if (autoload) {
+  const [path, ...opts] = autoload.split("|");
+  await openDemo(path);
+  if (opts.includes("coach")) await runCoach(false);
+  const t = opts.find((o) => o.startsWith("t="));
+  if (t && state.current) {
+    openReplay({ match: state.current.match, slot: state.current.slot, t: Number(t.slice(2)), catalog: state.catalog, title: "Debug" });
+  }
+}

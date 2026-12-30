@@ -8,17 +8,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lockcoach_core::analysis::{self, Report};
-use lockcoach_core::assets::{self, Catalog, ItemStat};
-use lockcoach_core::llm::{self, Provider};
-use lockcoach_core::locate::{self, DemoFile};
-use lockcoach_core::{Match, prompt};
+use coachlock_core::analysis::{self, Report};
+use coachlock_core::assets::{self, Catalog, ItemStat};
+use coachlock_core::llm::{self, Provider};
+use coachlock_core::locate::{self, DemoFile};
+use coachlock_core::review::{self, Review};
+use coachlock_core::{Match, prompt};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Bump when the parsed `Match` shape changes, so old caches are ignored.
-const CACHE_VERSION: u32 = 3;
-const KEYRING_SERVICE: &str = "lockcoach";
+const CACHE_VERSION: u32 = 4;
+const KEYRING_SERVICE: &str = "coachlock";
+/// Names used before the app was renamed from LockCoach; data is moved over once.
+const LEGACY_KEYRING_SERVICE: &str = "lockcoach";
+const LEGACY_IDENTIFIER: &str = "dev.lockcoach.app";
 /// Hero/item data and win rates are refreshed once a day.
 const ASSET_TTL_S: u64 = 24 * 3600;
 const WIN_RATE_WINDOW_S: u64 = 30 * 24 * 3600;
@@ -185,7 +189,7 @@ fn parse_cached(app: &AppHandle, path: &Path) -> CmdResult<Match> {
     {
         return Ok(m);
     }
-    let m = lockcoach_core::parse_demo(path, |p| {
+    let m = coachlock_core::parse_demo(path, |p| {
         let _ = app.emit(
             "parse-progress",
             Progress {
@@ -439,7 +443,9 @@ async fn coaching_prompt(app: &AppHandle, m: &Match, report: &Report) -> String 
 
 #[derive(Serialize)]
 struct Coaching {
+    /// Raw model answer; shown as Markdown when `review` is `None`.
     text: String,
+    review: Option<Review>,
     provider: Provider,
     model: String,
     cached: bool,
@@ -476,12 +482,13 @@ async fn coach(
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
         .collect();
     let cache_file = cache_dir(&app)?.join(format!(
-        "{}-p{slot}-{}-{safe_model}-c2.md",
+        "{}-p{slot}-{}-{safe_model}-c3.txt",
         cache_key(&path)?,
         provider.key_name()
     ));
     if !force && let Ok(text) = fs::read_to_string(&cache_file) {
         return Ok(Coaching {
+            review: review::parse(&text),
             text,
             provider,
             model,
@@ -490,11 +497,12 @@ async fn coach(
     }
 
     let user = coaching_prompt(&app, &m, &report).await;
-    let text = llm::complete(provider, &key, &model, prompt::SYSTEM, &user)
+    let text = llm::complete_json(provider, &key, &model, prompt::SYSTEM, &user)
         .await
         .map_err(|e| e.to_string())?;
     let _ = fs::write(&cache_file, &text);
     Ok(Coaching {
+        review: review::parse(&text),
         text,
         provider,
         model,
@@ -515,11 +523,11 @@ async fn prompt_preview(
     Ok(format!("{}\n\n---\n\n{user}", prompt::SYSTEM))
 }
 
-/// Debug builds only: replay to open at startup, from `LOCKCOACH_AUTOLOAD`.
+/// Debug builds only: replay to open at startup, from `COACHLOCK_AUTOLOAD`.
 #[tauri::command]
 fn debug_autoload() -> Option<String> {
     if cfg!(debug_assertions) {
-        std::env::var("LOCKCOACH_AUTOLOAD").ok()
+        std::env::var("COACHLOCK_AUTOLOAD").ok()
     } else {
         None
     }
@@ -582,6 +590,39 @@ async fn list_models(provider: Provider) -> CmdResult<Vec<String>> {
         .map_err(|e| e.to_string())
 }
 
+/// Move settings, caches and API keys left by the LockCoach builds.
+fn migrate_legacy(app: &AppHandle) {
+    let paths = app.path();
+    for dir in [paths.app_config_dir(), paths.app_cache_dir()].into_iter().flatten() {
+        let old = dir.with_file_name(LEGACY_IDENTIFIER);
+        let Ok(entries) = fs::read_dir(&old) else {
+            continue;
+        };
+        // WebView2 may have created the new folder already, so move entry by entry.
+        let _ = fs::create_dir_all(&dir);
+        for entry in entries.flatten() {
+            let target = dir.join(entry.file_name());
+            if entry.file_name() != "EBWebView" && !target.exists() {
+                let _ = fs::rename(entry.path(), target);
+            }
+        }
+    }
+    for provider in [Provider::Anthropic, Provider::OpenAI, Provider::Gemini] {
+        let Ok(old) = keyring::Entry::new(LEGACY_KEYRING_SERVICE, provider.key_name()) else {
+            continue;
+        };
+        let Ok(key) = old.get_password() else {
+            continue;
+        };
+        if api_key(provider).is_none()
+            && let Ok(new) = entry(provider)
+            && new.set_password(&key).is_ok()
+        {
+            let _ = old.delete_credential();
+        }
+    }
+}
+
 fn load_settings(app: &AppHandle) -> Settings {
     config_path(app)
         .ok()
@@ -597,6 +638,7 @@ fn main() {
         .setup(|app| {
             let handle = app.handle();
             let state = app.state::<AppState>();
+            migrate_legacy(handle);
             *state.settings.lock().unwrap() = load_settings(handle);
             *state.summaries.lock().unwrap() = load_summaries(handle);
             Ok(())

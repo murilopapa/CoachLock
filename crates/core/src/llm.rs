@@ -81,6 +81,28 @@ pub async fn complete(
     system: &str,
     user: &str,
 ) -> Result<String, LlmError> {
+    request(provider, key, model, system, user, false).await
+}
+
+/// Like [`complete`], but asks the provider for a JSON-only answer where it supports that.
+pub async fn complete_json(
+    provider: Provider,
+    key: &str,
+    model: &str,
+    system: &str,
+    user: &str,
+) -> Result<String, LlmError> {
+    request(provider, key, model, system, user, true).await
+}
+
+async fn request(
+    provider: Provider,
+    key: &str,
+    model: &str,
+    system: &str,
+    user: &str,
+    json: bool,
+) -> Result<String, LlmError> {
     let http = reqwest::Client::new();
     let v = match provider {
         Provider::Anthropic => {
@@ -97,17 +119,21 @@ pub async fn complete(
             send(provider, req).await?
         }
         Provider::OpenAI => {
+            let mut body = json!({
+                "model": model,
+                "max_completion_tokens": MAX_TOKENS,
+                "messages": [
+                    { "role": "system", "content": system },
+                    { "role": "user", "content": user },
+                ],
+            });
+            if json {
+                body["response_format"] = json!({ "type": "json_object" });
+            }
             let req = http
                 .post(format!("{OPENAI_URL}/chat/completions"))
                 .bearer_auth(key)
-                .json(&json!({
-                    "model": model,
-                    "max_completion_tokens": MAX_TOKENS,
-                    "messages": [
-                        { "role": "system", "content": system },
-                        { "role": "user", "content": user },
-                    ],
-                }));
+                .json(&body);
             send(provider, req).await?
         }
         Provider::Gemini => {
@@ -124,7 +150,10 @@ pub async fn complete(
                 .json(&json!({
                     "systemInstruction": { "parts": [{ "text": system }] },
                     "contents": [{ "role": "user", "parts": [{ "text": user }] }],
-                    "generationConfig": { "maxOutputTokens": MAX_TOKENS },
+                    "generationConfig": {
+                        "maxOutputTokens": MAX_TOKENS,
+                        "responseMimeType": if json { "application/json" } else { "text/plain" },
+                    },
                 }));
             send(provider, req).await?
         }

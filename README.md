@@ -1,11 +1,13 @@
 # CoachLock
 
+[![CI](https://github.com/murilopapa/CoachLock/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/murilopapa/CoachLock/actions/workflows/ci.yml)
+
 Desktop app that reads your Deadlock replays (`.dem`), shows what went well and what went
-wrong, and can ask an LLM for a written coaching review. You bring your own API key
+wrong, and lets you replay any moment on the minimap. It can also ask an LLM for a coaching
+review, where every point links to the moment it talks about. You bring your own API key
 (Anthropic, OpenAI or Google Gemini).
 
-The app is called **LockCoach** inside the code and the window title. The UI is in
-Brazilian Portuguese.
+The UI is in Brazilian Portuguese.
 
 > Not affiliated with Valve. Deadlock is in development, so a game patch can break replay
 > parsing until the parser catches up.
@@ -26,9 +28,24 @@ Brazilian Portuguese.
 - Deterministic checks split into "Pra melhorar" (to improve) and "Mandou bem" (did
   well). Examples: dying alone, dying with the ult ready, banking souls, multi-kills, ults
   that turned into kills.
-- Optional AI review. The app sends a text summary of the match to the model you picked.
-  The model answers with a summary, what went well, main mistakes, item swaps and a
-  suggested build. Each review is cached, so you pay for it once.
+- **Moment playback.** Click any time in the app to replay it on the minimap: a death in
+  the deaths table, a check, or a point in the AI review. The playback shows all heroes
+  with their health, ults and your casts, plus kills and an event list. The default
+  window is 30 seconds before and after the moment, and you can widen it to ±60 s or
+  ±120 s.
+- **AI review (optional).** The app sends a text summary of the match to the model you
+  picked. The model returns structured JSON: a summary, what went well, the main mistakes
+  with the time of each one, item swaps and a suggested build per phase. Each review is
+  cached, so you pay for it once.
+
+## Download
+
+Installers for Windows are attached to the
+[releases](https://github.com/murilopapa/CoachLock/releases). Every push to `master`
+publishes one.
+
+The installer is not code-signed, so Windows SmartScreen shows a warning the first time
+you run it. To continue, click "More info", then "Run anyway".
 
 ## Build locally
 
@@ -38,13 +55,16 @@ tried it there yet.
 ### Requirements
 
 - [Rust](https://rustup.rs) stable, 1.88 or newer (edition 2024)
-- Tauri CLI 2: `cargo install tauri-cli --version "^2" --locked`
+- Tauri CLI 2. Install it with Cargo or npm (the npm package is prebuilt and faster):
+  `cargo install tauri-cli --version "^2" --locked`, or use `npx @tauri-apps/cli@2` in
+  place of `cargo tauri` in the commands below.
 - Windows: WebView2 (already installed on Windows 10/11) and the MSVC build tools
   (Visual Studio Build Tools, "Desktop development with C++")
 - Linux: the [Tauri system packages](https://v2.tauri.app/start/prerequisites/#linux)
   (`webkit2gtk-4.1`, etc.)
 
-No Node.js is needed. The frontend is plain HTML, CSS and JS.
+No Node.js is needed unless you use the npm CLI. The frontend is plain HTML, CSS and JS
+with no build step.
 
 ### Run
 
@@ -64,7 +84,7 @@ cargo tauri build
 ```
 
 On Windows this writes an NSIS installer to
-`target/release/bundle/nsis/LockCoach_<version>_x64-setup.exe`.
+`target/release/bundle/nsis/CoachLock_<version>_x64-setup.exe`.
 
 ### Tests
 
@@ -98,23 +118,35 @@ review is about 13k input tokens.
 - Hero, item and map data and item win rates come from the community
   [deadlock-api.com](https://deadlock-api.com). These requests send no personal data.
 - Parsed matches and reviews are cached in the app cache folder
-  (`%LOCALAPPDATA%\dev.lockcoach.app` on Windows).
+  (`%LOCALAPPDATA%\dev.coachlock.app` on Windows).
 
 ## Project layout
 
 ```
-crates/core/        replay parsing, analysis and prompt (library: lockcoach-core)
-  src/parse.rs      one pass over the demo with boon-deadlock: stats, positions, kills, casts
+crates/core/        replay parsing, analysis and prompt (library: coachlock-core)
+  src/parse.rs      one pass over the demo with boon-deadlock: stats, positions, health, kills, casts
   src/abilities.rs  ability cooldowns, casts, ult readiness
   src/analysis.rs   deterministic findings (good and bad)
   src/prompt.rs     LLM system prompt and match summary
+  src/review.rs     typed AI review (JSON) with game times
   src/llm.rs        Anthropic, OpenAI and Gemini clients, model listing
   src/assets.rs     deadlock-api.com catalog and item win rates
   src/locate.rs     Steam library and replay folder discovery
-  examples/         debug probes (cargo run -p lockcoach-core --example dump -- file.dem)
+  examples/         debug probes (cargo run -p coachlock-core --example dump -- file.dem)
 app/src-tauri/      Tauri 2 backend: commands, caching, background preload, keyring
-app/ui/             frontend (index.html, app.js, style.css)
+app/ui/             frontend (index.html, app.js, replay.js, style.css)
+.github/workflows/  CI (dev and pull requests) and releases (master)
 ```
 
 Replay parsing uses [`boon-deadlock`](https://crates.io/crates/boon-deadlock). It supports
 replays from the 2026-09-29 patch onward.
+
+## Branches
+
+- `dev`: day-to-day work. Each push runs the tests and builds an installer artifact.
+- `master`: releases. Each push publishes the installer as a GitHub release, named after
+  the version in `app/src-tauri/tauri.conf.json`.
+
+## License
+
+[MIT](LICENSE)

@@ -1,11 +1,13 @@
 // Tiny Markdown renderer for the coach output: headings, lists, bold,
 // italics, inline code and paragraphs. Input is escaped before formatting.
+// Game times like 12:23 become links that open the replay of that moment.
 
 const escape = (s) =>
   s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-function inline(s) {
+export function inline(s) {
   return escape(s)
+    .replace(/(?<![\d:])(\d{1,2}):(\d{2})(?![\d:])/g, (t, m, sec) => `<a class="t-link" data-t="${Number(m) * 60 + Number(sec)}">${t}</a>`)
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>");

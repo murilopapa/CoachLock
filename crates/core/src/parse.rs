@@ -109,6 +109,7 @@ impl ControllerKeys {
 struct PawnKeys {
     cell: [Option<u64>; 3],
     offset: [Option<u64>; 3],
+    health: Option<u64>,
 }
 
 impl PawnKeys {
@@ -119,6 +120,7 @@ impl PawnKeys {
         Self {
             cell: [k("m_cellX"), k("m_cellY"), k("m_cellZ")],
             offset: [k("m_vecX"), k("m_vecY"), k("m_vecZ")],
+            health: s.resolve_field_key("m_iHealth"),
         }
     }
 }
@@ -171,8 +173,8 @@ struct Clock {
     now: f32,
 }
 
-/// Living player positions this tick: (controller slot, team, position).
-type Positions = Vec<(i32, i32, [f32; 3], bool)>;
+/// Player pawns this tick: (controller slot, team, position, alive, health).
+type Positions = Vec<(i32, i32, [f32; 3], bool, i32)>;
 
 pub fn parse_demo(path: &Path, mut progress: impl FnMut(f32)) -> Result<Match, ParseError> {
     let parser = boon::Parser::from_file(path)?;
@@ -300,12 +302,19 @@ pub fn parse_demo(path: &Path, mut progress: impl FnMut(f32)) -> Result<Match, P
         }
         if want_track {
             next_track = t + TRACK_EVERY_S;
-            for &(slot, _, [x, y, z], alive) in &positions {
+            for &(slot, _, [x, y, z], alive, hp) in &positions {
                 let Some(acc) = players.get_mut(&slot) else {
                     continue;
                 };
                 if alive {
-                    acc.track.push(TrackPoint { t, x, y, z });
+                    acc.track.push(TrackPoint {
+                        t,
+                        x,
+                        y,
+                        z,
+                        hp,
+                        hp_max: acc.hp_max as i32,
+                    });
                 }
                 let ult = tracker.ult_ready(slot, clock.now);
                 if ult.is_some() && acc.ult.learned_at.is_none() {
@@ -502,7 +511,8 @@ fn positions(
             continue;
         };
         let pos = boon::world_position(pawn, pk.cell, pk.offset);
-        out.push((slot, acc.team, [pos[0] as f32, pos[1] as f32, pos[2] as f32], alive));
+        let hp = pawn.get_i64(pk.health) as i32;
+        out.push((slot, acc.team, [pos[0] as f32, pos[1] as f32, pos[2] as f32], alive, hp));
     }
     out
 }
@@ -554,12 +564,12 @@ fn kill_from(
         .iter()
         .filter_map(|&i| pawn_owner(ctx, i))
         .collect();
-    let &(_, team, pos, _) = positions.iter().find(|p| p.0 == victim)?;
+    let &(_, team, pos, _, _) = positions.iter().find(|p| p.0 == victim)?;
 
     let mut allies_near = 0;
     let mut enemies_near = 0;
     let mut nearest_ally: Option<f32> = None;
-    for &(slot, other_team, other_pos, alive) in positions {
+    for &(slot, other_team, other_pos, alive, _) in positions {
         if slot == victim || !alive {
             continue;
         }

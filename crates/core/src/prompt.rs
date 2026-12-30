@@ -19,21 +19,23 @@ Regras:
 - Priorize: o que mais custou a partida vem primeiro.
 - Seja justo: reconheça o que o jogador fez bem com o mesmo cuidado que aponta os erros. Elogio também precisa de minuto e número.
 
-Formato (Markdown):
-## Resumo
-2-3 frases sobre a partida do jogador, com o ponto mais forte e o mais fraco.
-## O que foi bem
-2 a 4 pontos concretos (kills importantes, ult bem usada, lane, farm, objetivos, build). Use os alertas BOM e procure outros nos dados. Diga por que ajudou o time.
-## Principais erros
-Lista numerada (3 a 5 itens). Cada item: o que aconteceu (com minuto), por que é ruim, o que fazer no lugar.
-## Build: o que trocar
-2 a 4 trocas concretas no formato \"**Trocaria X por Y** (minuto da compra): porque ...\". Justifique com os heróis e itens inimigos, o kit do herói, o que aconteceu na partida (mortes, dano sofrido) e o winrate. Se a build estava boa, diga isso e aponte só o que ajustaria.
-## Build sugerida pra próxima
-Contra uma composição parecida com essa: early (até ~10 min), mid e late, com os itens em ordem e uma linha de motivo por fase. Use só itens que existem na lista da loja.
+Formato: responda SÓ com um objeto JSON válido, sem texto antes ou depois e sem bloco de código. Os textos podem usar **negrito**. Tempos no formato \"mm:ss\" (tempo de jogo, como nos dados). Use null em \"t\" quando o ponto não for sobre um momento.
+{
+  \"summary\": \"2-3 frases sobre a partida do jogador, com o ponto mais forte e o mais fraco.\",
+  \"good\": [{\"title\": \"frase curta\", \"t\": \"mm:ss\" ou null, \"detail\": \"o que fez e por que ajudou o time, com número\"}],
+  \"mistakes\": [{\"title\": \"frase curta\", \"t\": \"mm:ss\", \"what\": \"o que aconteceu\", \"why\": \"por que é ruim\", \"instead\": \"o que fazer no lugar\"}],
+  \"build_swaps\": [{\"from\": \"item comprado\", \"to\": \"item no lugar\", \"t\": \"mm:ss da compra\", \"why\": \"motivo\"}],
+  \"build_next\": [{\"phase\": \"early\", \"items\": [\"item\", \"item\"], \"why\": \"motivo\"}],
+  \"focus\": \"uma única coisa concreta pra treinar na próxima partida\"
+}
 
-Sobre winrate: itens caros e de late têm winrate inflado porque são comprados em jogos longos ou já ganhos. Compare itens de tier e horário de compra parecidos, e use o winrate como apoio, não como regra.
-## Foco pra próxima partida
-Uma única coisa concreta pra treinar.";
+Conteúdo:
+- good: 2 a 4 pontos concretos (kills importantes, ult bem usada, lane, farm, objetivos, build). Use os alertas BOM e procure outros nos dados.
+- mistakes: 3 a 5 itens, o que mais custou a partida primeiro. Sempre que o erro for um momento (uma morte, uma luta, uma ult guardada), \"t\" é o minuto exato dele, porque o app abre o replay desse momento no minimapa. Um erro que se repete: use a ocorrência mais clara e cite as outras no texto.
+- build_swaps: 2 a 4 trocas. Justifique com os heróis e itens inimigos, o kit do herói, o que aconteceu na partida (mortes, dano sofrido) e o winrate. Se a build estava boa, diga isso no summary e sugira só ajustes. Use os nomes exatos dos itens da lista da loja.
+- build_next: três fases (early até ~10 min, mid, late) contra uma composição parecida com essa, itens em ordem, só itens da lista da loja.
+
+Sobre winrate: itens caros e de late têm winrate inflado porque são comprados em jogos longos ou já ganhos. Compare itens de tier e horário de compra parecidos, e use o winrate como apoio, não como regra.";
 
 /// Optional data from deadlock-api.com that enriches the build analysis.
 #[derive(Default, Clone, Copy)]
@@ -209,7 +211,7 @@ pub fn build(m: &Match, r: &Report, extras: Extras) -> String {
 
     let _ = writeln!(
         s,
-        "\nAnalise o desempenho de {} ({}) seguindo o formato pedido.",
+        "\nAnalise o desempenho de {} ({}). Responda só com o JSON no formato pedido.",
         me.name, me.hero
     );
     s
