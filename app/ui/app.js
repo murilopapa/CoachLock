@@ -1579,21 +1579,19 @@ async function downloadReplay(matchId, btn) {
 function benchRow(m, rank) {
   const scale = Math.max(Math.abs(m.p75), Math.abs(m.value));
   const fmt = (v) => fmtUnit(v, m.unit, scale);
-  const lo0 = Math.min(m.value, m.p25), hi0 = Math.max(m.value, m.p75);
-  const pad = (hi0 - lo0) * 0.15 || Math.abs(m.p50) * 0.2 || 1;
-  const lo = lo0 >= 0 ? Math.max(0, lo0 - pad) : lo0 - pad;
-  const hi = hi0 + pad;
-  const pos = (v) => (((v - lo) / (hi - lo)) * 100).toFixed(1);
   const pct = Math.round(m.percentile);
+  // The bar is a percentile scale (left = worse, right = better): a value scale pins every
+  // value past p75 to the same spot. Percentiles already account for "lower is better".
+  const youAt = Math.min(99, Math.max(1, m.percentile)).toFixed(1);
   // Percentiles near the median are neither good nor bad.
   const cls = pct >= 60 ? "good" : pct <= 40 ? "bad" : "mid";
   return `<div class="bench-row">
       <div class="b-label"><b>${esc(m.label)}</b><span class="muted tiny">você ${fmt(m.value)} · mediana ${fmt(m.p50)} · ${m.better === "lower" ? "menor é melhor" : "maior é melhor"}</span></div>
       <div class="pbar" role="img" aria-label="${esc(m.label)}: você ${esc(fmt(m.value))}, mediana ${esc(fmt(m.p50))}">
         <div class="track"></div>
-        <div class="band" style="left:${pos(m.p25)}%;width:${(pos(m.p75) - pos(m.p25)).toFixed(1)}%" title="Metade do meio dos jogadores: ${esc(fmt(m.p25))} a ${esc(fmt(m.p75))}"></div>
-        <div class="median" style="left:${pos(m.p50)}%" title="Mediana: ${esc(fmt(m.p50))}"></div>
-        <div class="you ${cls}" style="left:${pos(m.value)}%" title="Você: ${esc(fmt(m.value))}"></div>
+        <div class="band" style="left:25%;width:50%" title="Metade do meio dos jogadores: ${esc(fmt(m.p25))} a ${esc(fmt(m.p75))}"></div>
+        <div class="median" style="left:50%" title="Mediana: ${esc(fmt(m.p50))}"></div>
+        <div class="you ${cls}" style="left:${youAt}%" title="Você: ${esc(fmt(m.value))}"></div>
       </div>
       <div class="b-pct"><span class="muted tiny">percentil</span> <b class="${cls === "good" ? "up" : cls === "bad" ? "down" : ""}">${pct}</b>
         <span class="muted tiny b-rank">no seu rank ${rank}</span></div></div>`;
@@ -1609,7 +1607,7 @@ function nivelHtml(b) {
   const avg = Math.round(b.metrics.reduce((a, m) => a + m.percentile, 0) / b.metrics.length);
   return `<div class="card"><h3>Nível</h3>
       <p class="verdict">Na média, você está no <b>percentil ${avg}</b> do seu rank (${esc(b.badge_label)}) com ${esc(hero)}.</p>
-      <p class="muted tiny">Comparado com ${fmtNum(b.matches_sampled)} partidas. Percentil 50 é a mediana; quanto maior, melhor. A faixa dourada é a metade do meio dos jogadores (25% a 75%), o traço é a mediana e o losango é você.</p>
+      <p class="muted tiny">Comparado com ${fmtNum(b.matches_sampled)} partidas. A barra vai de pior (esquerda) a melhor (direita): a faixa dourada é a metade do meio dos jogadores (percentil 25 a 75), o traço é a mediana e o losango é você.</p>
       <div>${b.metrics.map((m) => benchRow(m, `(${esc(b.badge_label)}) com ${esc(hero)}`)).join("")}</div>
       ${b.sources?.length ? `<p class="sources">Fonte: ${b.sources.map(esc).join(" · ")}</p>` : ""}</div>`;
 }
