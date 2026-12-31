@@ -37,6 +37,17 @@ The UI is in Brazilian Portuguese.
   with their health, ults and your casts, plus kills and an event list. The default
   window is 30 seconds before and after the moment, and you can widen it to ±60 s or
   ±120 s.
+- **Match history and trends.** Your last 30 matches from deadlock-api.com, with checks
+  computed from the match metadata alone (no replay needed): deaths alone, deaths in a
+  lost fight, souls per minute, wave troopers, confirmed orbs and neutral souls. The
+  trends cover the last 15 matches and point out a problem that repeats ("Você repetiu
+  isso em 3 das últimas 5"). Deaths with the ult ready need the replay, so the history
+  leaves them out.
+- **Focus.** Pick one thing to work on, optionally tied to a trend. Each later match is
+  compared to your average over the 5 matches before you set it.
+- **Replay download.** Valve keeps replays for about one to two months. While a match's
+  replay still exists, the app can download it into its own `replays` folder, so you
+  don't have to watch it in the client first.
 - **AI review (optional).** The app sends a text summary of the match to the model you
   picked. The model returns structured JSON: a summary, what went well, the main mistakes
   with the time of each one, item swaps and a suggested build per phase. Each review is
@@ -101,6 +112,11 @@ cargo test --workspace
 Deadlock only saves a replay after you watch it once in the game client. Open the match in
 the client, start the replay, and the `.dem` file appears in the replays folder.
 
+For recent matches (about the last one to two months) you can also download the replay
+from the match history. Downloads go to the `replays` folder in the app data folder
+(`%APPDATA%\dev.coachlock.app\replays` on Windows), which the app scans like the Steam
+ones.
+
 ## AI setup
 
 1. Open **Configurações** (settings).
@@ -121,7 +137,8 @@ review is about 13k input tokens.
   text before you send it.
 - Hero, item and map data, item win rates and match farm data come from the community
   [deadlock-api.com](https://deadlock-api.com). These requests send only public ids
-  (hero id, match id), no personal data.
+  (hero id, match id), no personal data. The match history also sends your Steam account
+  id, which is public. Replay downloads come straight from Valve's replay servers.
 - Parsed matches and reviews are cached in the app cache folder
   (`%LOCALAPPDATA%\dev.coachlock.app` on Windows).
 
@@ -135,6 +152,8 @@ crates/core/        replay parsing, analysis and prompt (library: coachlock-core
   src/prompt.rs     LLM system prompt and match summary
   src/review.rs     typed AI review (JSON) with game times
   src/farm.rs       wave and jungle farm from the deadlock-api.com match metadata
+  src/history.rs    match history, per-match checks from the metadata, trends, focus math
+  src/download.rs   Valve replay lookup, availability check and download
   src/llm.rs        Anthropic, OpenAI and Gemini clients, model listing
   src/assets.rs     deadlock-api.com catalog and item win rates
   src/locate.rs     Steam library and replay folder discovery

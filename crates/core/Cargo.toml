@@ -7,6 +7,9 @@ license = "MIT"
 [dependencies]
 boon-deadlock = "0.21"
 boon-proto = "0.6"
+# Valve demo downloads. Both are pure Rust (bzip2 defaults to libbz2-rs-sys): no C toolchain.
+bzip2 = "0.6"
+ruzstd = "0.9"
 prost = "0.14.6"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "charset", "http2"] }
 serde = { version = "1.0.230", features = ["derive"] }

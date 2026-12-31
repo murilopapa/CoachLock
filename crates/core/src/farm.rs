@@ -10,7 +10,7 @@ use crate::model::{Match, Player};
 
 const API_URL: &str = "https://api.deadlock-api.com/v1";
 /// SteamID64 of account id 0; the API identifies players by 32-bit account id.
-const STEAM64_BASE: u64 = 76_561_197_960_265_728;
+pub const STEAM64_BASE: u64 = 76_561_197_960_265_728;
 /// Phase boundaries for the jungle timeline, in seconds.
 const PHASES: [f32; 2] = [600.0, 1200.0];
 

@@ -73,8 +73,8 @@ pub struct Death {
 /// Window before a death in which casts count as a reaction.
 pub const REACTION_WINDOW_S: f32 = 10.0;
 /// Allied deaths this recent and this close mean the fight was already lost.
-const LOST_FIGHT_S: f32 = 20.0;
-const LOST_FIGHT_RADIUS: f32 = 3000.0;
+pub(crate) const LOST_FIGHT_S: f32 = 20.0;
+pub(crate) const LOST_FIGHT_RADIUS: f32 = 3000.0;
 /// Dying this soon after respawning counts as running back in too early.
 const QUICK_DEATH_AFTER_RESPAWN_S: f32 = 40.0;
 /// Below this, the death was a burst: no time to react.

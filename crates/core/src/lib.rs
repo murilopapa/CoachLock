@@ -3,7 +3,9 @@
 pub mod abilities;
 pub mod analysis;
 pub mod assets;
+pub mod download;
 pub mod farm;
+pub mod history;
 pub mod llm;
 pub mod locate;
 pub mod model;
