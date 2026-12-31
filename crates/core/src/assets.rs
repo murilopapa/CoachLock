@@ -16,6 +16,8 @@ pub enum AssetError {
     Http(#[from] reqwest::Error),
     #[error("deadlock-api respondeu {0}")]
     Status(u16),
+    #[error("resposta inválida do deadlock-api: {0}")]
+    Json(#[from] serde_json::Error),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

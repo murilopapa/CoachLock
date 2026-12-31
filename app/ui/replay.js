@@ -10,7 +10,8 @@ const fmtTime = (t) => {
 const fmtDelta = (d) => `${d < 0 ? "−" : "+"}${fmtTime(Math.abs(d))}`;
 
 const S = 1000; // SVG units for the whole map
-const TEAM_COLOR = { 2: "var(--amber)", 3: "var(--sapphire)" };
+/// Ring colours relative to the followed hero: you, your allies, your enemies.
+const RING = { me: "var(--gold-hi)", ally: "var(--info)", enemy: "var(--bad)" };
 const WINDOWS = [30, 60, 120];
 const SPEEDS = [0.5, 1, 2, 4];
 /// Casts of heroes further than this from you (Hammer units, ~76 m) are not shown.
@@ -193,6 +194,7 @@ export function openReplay({ match, slot, t, catalog, title, note }) {
           <button class="btn ghost small" data-act="fit" title="Voltar pro lance">Lance</button>
           <button class="btn ghost small" data-act="all" title="Mapa inteiro">Mapa</button>
         </div>
+        <div class="rp-legend"><span><i style="border-color:${RING.me}"></i>Você</span><span><i style="border-color:${RING.ally}"></i>Aliados</span><span><i style="border-color:${RING.enemy}"></i>Inimigos</span></div>
       </div>
       <aside class="rp-side">
         <h4>Eventos</h4>
@@ -316,6 +318,7 @@ function setup() {
   const svg = document.querySelector("#rp-svg");
   const mapImg = v.catalog?.map?.image;
   const me = m.players.find((p) => p.slot === v.slot);
+  const ring = (p) => (p.slot === v.slot ? RING.me : p.team === me?.team ? RING.ally : RING.enemy);
   let path = "", prev = null;
   for (const tp of me?.track ?? []) {
     if (tp.t < v.t0 || tp.t > v.t1) continue;
@@ -329,19 +332,19 @@ function setup() {
       const mine = p.slot === v.slot;
       const icon = v.catalog?.heroes?.[p.hero_id]?.icon;
       return `<g class="rp-hero" data-slot="${p.slot}" style="display:none">
-        <circle r="1.2" fill="${TEAM_COLOR[p.team]}" stroke="${mine ? "#fff" : "#000"}" stroke-width="${mine ? 0.22 : 0.1}"/>
+        <circle r="1.32" fill="${ring(p)}" stroke="#000" stroke-width="0.12"/>
         ${icon ? `<image href="${esc(icon)}" x="-1" y="-1" width="2" height="2" clip-path="url(#rp-clip)"/>` : `<circle r="1" fill="var(--panel-2)"/>`}
-        <rect class="hp-bg" x="-1" y="1.45" width="2" height="0.32" rx="0.12" fill="#000" opacity=".7"/>
-        <rect class="hp" x="-1" y="1.45" width="2" height="0.32" rx="0.12"/>
-        <text class="cast" y="-1.65" text-anchor="middle" font-weight="700" stroke="#000" stroke-width="0.16" paint-order="stroke"></text>
+        <rect class="hp-bg" x="-1.25" y="1.5" width="2.5" height="0.5" rx="0.15" fill="#000" opacity=".8"/>
+        <rect class="hp" x="-1.2" y="1.55" width="2.4" height="0.4" rx="0.12"/>
+        <text class="cast" y="-1.75" text-anchor="middle" font-weight="700" stroke="#000" stroke-width="0.16" paint-order="stroke"></text>
         <title>${esc(p.hero)} · ${esc(p.name)}</title></g>`;
     })
     .join("");
   svg.innerHTML = `
     <defs><clipPath id="rp-clip" clipPathUnits="objectBoundingBox"><circle cx=".5" cy=".5" r=".5"/></clipPath></defs>
     <rect x="${-S}" y="${-S}" width="${S * 3}" height="${S * 3}" fill="#0b0a09"/>
-    ${mapImg ? `<image href="${esc(mapImg)}" x="0" y="0" width="${S}" height="${S}" style="filter: brightness(1.7) contrast(1.15)"/>` : `<rect width="${S}" height="${S}" fill="var(--panel-2)"/>`}
-    <path id="rp-path" d="${path}" fill="none" stroke="#fff" opacity=".35"/>
+    ${mapImg ? `<image href="${esc(mapImg)}" x="0" y="0" width="${S}" height="${S}" class="minimap-img"/>` : `<rect width="${S}" height="${S}" fill="var(--panel-2)"/>`}
+    <path id="rp-path" d="${path}" fill="none" stroke="var(--gold-hi)" opacity=".5"/>
     <g id="rp-kills"></g>
     <g id="rp-heroes">${heroes}</g>`;
   v.heroEls = new Map([...svg.querySelectorAll(".rp-hero")].map((g) => [Number(g.dataset.slot), g]));
@@ -417,7 +420,7 @@ function draw() {
     const pct = hpMax > 0 ? Math.max(0, Math.min(1, s.hp / hpMax)) : null;
     g.querySelector(".hp-bg").style.display = hp.style.display = pct == null ? "none" : "";
     if (pct != null) {
-      hp.setAttribute("width", (2 * pct).toFixed(3));
+      hp.setAttribute("width", (2.4 * pct).toFixed(3));
       hp.setAttribute("fill", pct < 0.3 ? "var(--bad)" : "var(--good)");
     }
     // Casts only for you and for heroes close to you; the rest is just position.

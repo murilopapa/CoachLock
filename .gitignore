@@ -1,3 +1,5 @@
 /target
 *.dem
 node_modules/
+.claude/
+.cdp/

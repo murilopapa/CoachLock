@@ -12,11 +12,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::assets::AssetError;
+use crate::farm::STEAM64_BASE;
+use crate::history::HistoryEntry;
 use crate::model::Match;
 
 const API: &str = "https://api.deadlock-api.com/v1";
-/// SteamID64 of account id 0; the API identifies players by 32-bit account id.
-const STEAM64_BASE: u64 = 76_561_197_960_265_728;
 pub const WINDOW_DAYS: u64 = 30;
 /// Below this many matches in the rank tier, the neighbouring tiers are added.
 pub const MIN_SAMPLES: i64 = 300;
@@ -165,40 +165,49 @@ pub fn account_id(steam_id: u64) -> Option<u64> {
     steam_id.checked_sub(STEAM64_BASE).filter(|&a| a > 0 && a <= u32::MAX as u64)
 }
 
-async fn get(http: &reqwest::Client, url: &str) -> Result<Value, AssetError> {
-    let res = http.get(url).send().await?;
+async fn get(url: &str) -> Result<Value, AssetError> {
+    let res = crate::history::http().get(url).send().await?;
     if !res.status().is_success() {
         return Err(AssetError::Status(res.status().as_u16()));
     }
     Ok(res.json().await?)
 }
 
-/// Badge shown after `match_id` (match history), or the current rank when the
-/// match has none (unranked, or not in the history). `Ok(None)` when unranked.
-pub async fn fetch_badge(account_id: u64, match_id: Option<u64>) -> Result<Option<BadgeInfo>, AssetError> {
-    let http = reqwest::Client::new();
-    if let Some(match_id) = match_id {
-        let url = format!("{API}/players/{account_id}/match-history");
-        // A failure here only loses the match-time badge; the current rank still works.
-        if let Ok(v) = get(&http, &url).await {
-            let badge = v
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|e| e.get("match_id").and_then(Value::as_u64) == Some(match_id))
-                .and_then(|e| e.get("ranked_display_badge")?.as_i64())
-                .filter(|&b| b > 0);
-            if let Some(badge) = badge {
-                return Ok(Some(BadgeInfo { badge, at_match: true, source: url }));
-            }
-        }
-    }
+/// Badge shown after `match_id`, read from the player's match history.
+pub fn badge_at_match(history: &[HistoryEntry], account_id: u64, match_id: u64) -> Option<BadgeInfo> {
+    let badge = history
+        .iter()
+        .find(|e| e.match_id == match_id)?
+        .ranked_display_badge
+        .filter(|&b| b >= 10)?;
+    Some(BadgeInfo {
+        badge,
+        at_match: true,
+        source: format!("{API}/players/{account_id}/match-history"),
+    })
+}
+
+/// The player's current rank. `Ok(None)` when unranked.
+pub async fn fetch_current_badge(account_id: u64) -> Result<Option<BadgeInfo>, AssetError> {
     let url = format!("{API}/players/{account_id}/rank");
-    let v = get(&http, &url).await?;
+    let v = get(&url).await?;
     Ok(v.get("badge")
         .and_then(Value::as_i64)
         .filter(|&b| b >= 10)
         .map(|badge| BadgeInfo { badge, at_match: false, source: url }))
+}
+
+/// Badge at `match_id` from the match history, or the current rank when the
+/// match has none (unranked, or not in the history). `Ok(None)` when unranked.
+pub async fn fetch_badge(account_id: u64, match_id: Option<u64>) -> Result<Option<BadgeInfo>, AssetError> {
+    if let Some(match_id) = match_id
+        // A failure here only loses the match-time badge; the current rank still works.
+        && let Ok(history) = crate::history::fetch_history(account_id).await
+        && let Some(b) = badge_at_match(&history, account_id, match_id)
+    {
+        return Ok(Some(b));
+    }
+    fetch_current_badge(account_id).await
 }
 
 fn badge_range(tier: i64, widen: bool) -> (i64, i64) {
@@ -216,13 +225,12 @@ pub async fn fetch_reference(hero_id: i64, badge: i64, now_unix: u64) -> Result<
     if tier <= 0 || hero_id <= 0 {
         return Ok(None);
     }
-    let http = reqwest::Client::new();
     // Whole days, so the same query repeats exactly and hits the API's cache.
     let since = (now_unix.saturating_sub(WINDOW_DAYS * 86_400)) / 86_400 * 86_400;
     let mut sources = Vec::new();
 
     let ranks_url = format!("{API}/assets/ranks");
-    let rank_name = get(&http, &ranks_url)
+    let rank_name = get(&ranks_url)
         .await
         .ok()
         .and_then(|v| {
@@ -244,7 +252,7 @@ pub async fn fetch_reference(hero_id: i64, badge: i64, now_unix: u64) -> Result<
             "{API}/analytics/player-performance-curve?hero_ids={hero_id}&min_average_badge={lo}\
              &max_average_badge={hi}&min_unix_timestamp={since}&resolution=0"
         );
-        let raw: Vec<RawCurvePoint> = serde_json::from_value(get(&http, &url).await?).unwrap_or_default();
+        let raw: Vec<RawCurvePoint> = serde_json::from_value(get(&url).await?).unwrap_or_default();
         let samples = raw.iter().map(|p| p.samples).max().unwrap_or(0);
         if samples >= MIN_SAMPLES || widen {
             sources.push(url);
@@ -275,7 +283,7 @@ pub async fn fetch_reference(hero_id: i64, badge: i64, now_unix: u64) -> Result<
          &max_average_badge={max_badge}&min_unix_timestamp={since}"
     );
     let metrics: BTreeMap<String, MetricValues> =
-        serde_json::from_value(get(&http, &url).await?).unwrap_or_default();
+        serde_json::from_value(get(&url).await?).unwrap_or_default();
     sources.push(url);
 
     Ok(Some(Reference {
@@ -293,15 +301,15 @@ pub async fn fetch_reference(hero_id: i64, badge: i64, now_unix: u64) -> Result<
 
 /// Compared metrics: (our key, API metric, label, unit, lower is better).
 const METRICS: &[(&str, &str, &str, &str, bool)] = &[
-    ("souls_per_min", "net_worth_per_min", "Almas por minuto", "almas/min", false),
+    ("souls_per_min", "net_worth_per_min", "Almas por minuto", "/min", false),
     ("kills", "kills", "Abates", "", false),
     ("deaths", "deaths", "Mortes", "", true),
     ("assists", "assists", "Assistências", "", false),
     ("last_hits", "last_hits", "Last hits", "", false),
     ("denies", "denies", "Denies", "", false),
-    ("hero_damage_per_min", "player_damage_per_min", "Dano em heróis por minuto", "dano/min", false),
-    ("healing_per_min", "player_healing_per_min", "Cura por minuto", "cura/min", false),
-    ("objective_damage_per_min", "boss_damage_per_min", "Dano em objetivos por minuto", "dano/min", false),
+    ("hero_damage_per_min", "player_damage_per_min", "Dano em heróis por minuto", "/min", false),
+    ("healing_per_min", "player_healing_per_min", "Cura por minuto", "/min", false),
+    ("objective_damage_per_min", "boss_damage_per_min", "Dano em objetivos por minuto", "/min", false),
 ];
 
 /// The player's numbers in this match against `reference`.
@@ -412,6 +420,18 @@ mod tests {
         assert_eq!(badge_range(5, true), (41, 66));
         assert_eq!(badge_range(11, true), (101, 116));
         assert_eq!(badge_range(1, true), (1, 26));
+    }
+
+    #[test]
+    fn badge_comes_from_the_match_in_history() {
+        let entry = |match_id, badge| HistoryEntry { match_id, ranked_display_badge: badge, ..Default::default() };
+        let history = [entry(1, Some(56)), entry(2, Some(0)), entry(3, None)];
+        let b = badge_at_match(&history, 7, 1).unwrap();
+        assert_eq!((b.badge, b.at_match), (56, true));
+        assert!(b.source.ends_with("/players/7/match-history"));
+        assert!(badge_at_match(&history, 7, 2).is_none());
+        assert!(badge_at_match(&history, 7, 3).is_none());
+        assert!(badge_at_match(&history, 7, 4).is_none());
     }
 
     #[test]
