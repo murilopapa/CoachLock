@@ -1,16 +1,18 @@
 // No console window on Windows, in dev builds too.
 #![windows_subsystem = "windows"]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use coachlock_core::analysis::{self, Report};
 use coachlock_core::assets::{self, Catalog, ItemStat};
-use coachlock_core::farm::{self, FarmReport, MatchFarm};
+use coachlock_core::download::{self, Availability};
+use coachlock_core::farm::{self, FarmReport, MatchFarm, STEAM64_BASE};
+use coachlock_core::history::{self, FocusResult, HistoryEntry, MatchChecks, MatchMeta, Trend};
 use coachlock_core::llm::{self, Provider};
 use coachlock_core::locate::{self, DemoFile};
 use coachlock_core::review::{self, Review};
@@ -27,6 +29,28 @@ const LEGACY_IDENTIFIER: &str = "dev.lockcoach.app";
 /// Hero/item data and win rates are refreshed once a day.
 const ASSET_TTL_S: u64 = 24 * 3600;
 const WIN_RATE_WINDOW_S: u64 = 30 * 24 * 3600;
+/// The match history list is refetched after this long.
+const HISTORY_TTL_S: u64 = 10 * 60;
+/// Even a forced refresh reuses a list this recent: the UI forces one on every
+/// `history-updated`, which must not turn into a request per event.
+const HISTORY_FORCE_MIN_S: u64 = 30;
+/// Minimum time between two `history-updated` events (the last one of a batch
+/// is always sent).
+const HISTORY_EVENT_EVERY: Duration = Duration::from_secs(1);
+/// Matches the history view shows (and fetches metadata for).
+const HISTORY_MATCHES: usize = 30;
+/// Background requests to deadlock-api.com / Valve at once.
+const HISTORY_WORKERS: usize = 3;
+/// Missing metadata (very recent matches) is asked for again after this long.
+const META_RETRY_S: u64 = 10 * 60;
+/// A replay Valve still had is checked again after this long; one with an
+/// unknown status sooner. Expired replays never come back.
+const AVAILABLE_RECHECK_S: u64 = 6 * 3600;
+const UNKNOWN_RECHECK_S: u64 = 3600;
+/// Valve keeps replays one to two months; past this they count as expired.
+const REPLAY_KEPT_S: u64 = 75 * 24 * 3600;
+/// Minimum time between two `download-progress` events.
+const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 
 type CmdResult<T> = Result<T, String>;
 
@@ -81,6 +105,136 @@ struct AppState {
     item_stats: Mutex<HashMap<i64, Arc<Vec<ItemStat>>>>,
     /// Match metadata from deadlock-api.com, by match id.
     farms: Mutex<HashMap<u64, Arc<MatchFarm>>>,
+    /// Match history of the local account.
+    history: Mutex<Option<HistoryList>>,
+    /// Trimmed match metadata for the history checks, by match id.
+    metas: Mutex<HashMap<u64, Arc<MatchMeta>>>,
+    /// When the API last had no metadata for a match, by match id.
+    meta_missing: Mutex<HashMap<u64, u64>>,
+    /// Valve's copy of each replay, persisted in `replay-status.json`.
+    remote: Mutex<HashMap<u64, RemoteReplay>>,
+    /// Background metadata and replay-status requests.
+    jobs: Mutex<Jobs>,
+    /// Matches being downloaded right now.
+    downloading: Mutex<HashSet<u64>>,
+    /// Where downloaded replays go; scanned like the Steam replay folders.
+    downloads_dir: OnceLock<PathBuf>,
+}
+
+/// The player's matches (newest first) and when they were fetched.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HistoryList {
+    account_id: u64,
+    fetched_at: u64,
+    entries: Arc<Vec<HistoryEntry>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RemoteReplay {
+    demo_url: Option<String>,
+    status: Availability,
+    checked_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Job {
+    Meta(u64),
+    Replay(u64),
+}
+
+#[derive(Default)]
+struct Jobs {
+    pending: VecDeque<Job>,
+    running: HashSet<Job>,
+    workers: usize,
+    /// A finished job brought something new that no event announced yet.
+    dirty: bool,
+    last_event: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ReplayState {
+    /// `{match_id}.dem` is in a replay folder.
+    Local,
+    /// Valve still has it: it can be downloaded.
+    Available,
+    Expired,
+    Unknown,
+}
+
+impl From<Availability> for ReplayState {
+    fn from(a: Availability) -> Self {
+        match a {
+            Availability::Available => Self::Available,
+            Availability::Expired => Self::Expired,
+            Availability::Unknown => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct HistoryMatch {
+    match_id: u64,
+    start_time: u64,
+    hero_id: i64,
+    won: bool,
+    kills: i64,
+    deaths: i64,
+    assists: i64,
+    net_worth: i64,
+    duration_s: f32,
+    badge: Option<i64>,
+    replay: ReplayState,
+    local_path: Option<String>,
+    /// `None` until the match metadata arrives (or when the API lacks it).
+    checks: Option<MatchChecks>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct History {
+    account_id: u64,
+    /// Rank badge from the newest ranked match.
+    badge: Option<i64>,
+    matches: Vec<HistoryMatch>,
+    trends: Vec<Trend>,
+}
+
+#[derive(Serialize, Clone)]
+struct DownloadProgress {
+    match_id: u64,
+    p: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Focus {
+    text: String,
+    /// A trend key; results are only computed with one.
+    metric: Option<String>,
+    /// Seconds since the Unix epoch.
+    set_at: u64,
+}
+
+/// What `focus.json` holds.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct StoredFocus {
+    focus: Option<Focus>,
+    /// The metric's average over the matches before `set_at`, fixed when the
+    /// focus is set (older matches may lose their metadata later).
+    baseline: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FocusInput {
+    text: String,
+    metric: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct FocusState {
+    current: Option<Focus>,
+    results: Vec<FocusResult>,
 }
 
 #[derive(Serialize)]
@@ -122,10 +276,14 @@ fn now_unix() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn config_path(app: &AppHandle) -> CmdResult<PathBuf> {
+fn config_file(app: &AppHandle, name: &str) -> CmdResult<PathBuf> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir.join("settings.json"))
+    Ok(dir.join(name))
+}
+
+fn config_path(app: &AppHandle) -> CmdResult<PathBuf> {
+    config_file(app, "settings.json")
 }
 
 fn cache_root(app: &AppHandle) -> CmdResult<PathBuf> {
@@ -181,6 +339,9 @@ fn steam_id(state: &AppState) -> Option<u64> {
 fn replay_dirs(state: &AppState) -> Vec<PathBuf> {
     let mut dirs = locate::replay_dirs();
     for dir in &state.settings.lock().unwrap().extra_dirs {
+        locate::push_unique_dir(&mut dirs, dir.clone());
+    }
+    if let Some(dir) = state.downloads_dir.get() {
         locate::push_unique_dir(&mut dirs, dir.clone());
     }
     dirs
@@ -592,6 +753,459 @@ fn debug_autoload() -> Option<String> {
     }
 }
 
+// ---------- Match history ----------
+
+/// deadlock-api.com account id of the local player.
+fn account_id(state: &AppState) -> CmdResult<u64> {
+    steam_id(state)
+        .and_then(|id| id.checked_sub(STEAM64_BASE))
+        .ok_or_else(|| "Conta Steam não encontrada. Informe seu SteamID nas Configurações.".into())
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(file: &Path) -> Option<T> {
+    serde_json::from_slice(&fs::read(file).ok()?).ok()
+}
+
+fn write_json<T: Serialize>(file: &Path, value: &T) {
+    if let Ok(json) = serde_json::to_vec(value) {
+        let _ = fs::write(file, json);
+    }
+}
+
+/// The player's matches: from memory or disk while fresh, else from the API,
+/// falling back to the stale copy when the API is unreachable. `force` only
+/// shortens the freshness to `HISTORY_FORCE_MIN_S`.
+async fn history_list(app: &AppHandle, account: u64, force: bool) -> CmdResult<HistoryList> {
+    let state = app.state::<AppState>();
+    let file = cache_root(app)?.join(format!("history-{account}.json"));
+    let memory = state.history.lock().unwrap().clone();
+    let cached = memory
+        .or_else(|| read_json::<HistoryList>(&file))
+        .filter(|h| h.account_id == account);
+    let max_age = if force { HISTORY_FORCE_MIN_S } else { HISTORY_TTL_S };
+    if let Some(h) = &cached
+        && now_unix().saturating_sub(h.fetched_at) < max_age
+    {
+        *state.history.lock().unwrap() = Some(h.clone());
+        return Ok(h.clone());
+    }
+    let list = match history::fetch_history(account).await {
+        Ok(entries) => HistoryList {
+            account_id: account,
+            fetched_at: now_unix(),
+            entries: Arc::new(entries),
+        },
+        Err(e) => return cached.ok_or_else(|| format!("não deu pra buscar o histórico: {e}")),
+    };
+    write_json(&file, &list);
+    *state.history.lock().unwrap() = Some(list.clone());
+    Ok(list)
+}
+
+fn meta_file(app: &AppHandle, match_id: u64) -> CmdResult<PathBuf> {
+    let dir = cache_root(app)?.join("meta");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join(format!("{match_id}-v{}.json", history::META_VERSION)))
+}
+
+/// Trimmed metadata already at hand (memory or disk), without the network.
+fn known_meta(app: &AppHandle, match_id: u64) -> Option<Arc<MatchMeta>> {
+    let state = app.state::<AppState>();
+    if let Some(m) = state.metas.lock().unwrap().get(&match_id).cloned() {
+        return Some(m);
+    }
+    let meta = Arc::new(read_json::<MatchMeta>(&meta_file(app, match_id).ok()?)?);
+    state.metas.lock().unwrap().insert(match_id, meta.clone());
+    Some(meta)
+}
+
+/// Whether to ask the API for metadata it did not have last time.
+fn meta_due(state: &AppState, match_id: u64) -> bool {
+    let missing = state.meta_missing.lock().unwrap();
+    missing
+        .get(&match_id)
+        .is_none_or(|&t| now_unix().saturating_sub(t) >= META_RETRY_S)
+}
+
+/// Fetch and cache one match's metadata. True when it arrived.
+async fn run_meta_job(app: &AppHandle, match_id: u64) -> bool {
+    let state = app.state::<AppState>();
+    let Ok(Some(meta)) = history::fetch_meta(match_id).await else {
+        state.meta_missing.lock().unwrap().insert(match_id, now_unix());
+        return false;
+    };
+    // Without paths the deaths cannot be judged yet: keep it for this run only.
+    if meta.has_paths
+        && let Ok(file) = meta_file(app, match_id)
+    {
+        write_json(&file, &meta);
+    }
+    state.meta_missing.lock().unwrap().remove(&match_id);
+    state.metas.lock().unwrap().insert(match_id, Arc::new(meta));
+    true
+}
+
+fn save_remote(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let remote = state.remote.lock().unwrap().clone();
+    if let Ok(root) = cache_root(app) {
+        write_json(&root.join("replay-status.json"), &remote);
+    }
+}
+
+fn load_remote(app: &AppHandle) -> HashMap<u64, RemoteReplay> {
+    cache_root(app)
+        .ok()
+        .and_then(|root| read_json(&root.join("replay-status.json")))
+        .unwrap_or_default()
+}
+
+/// What is known about Valve's copy of a replay, and whether to check again.
+fn remote_state(state: &AppState, match_id: u64) -> (ReplayState, bool) {
+    let remote = state.remote.lock().unwrap();
+    let Some(r) = remote.get(&match_id) else {
+        return (ReplayState::Unknown, true);
+    };
+    let age = now_unix().saturating_sub(r.checked_at);
+    let due = match r.status {
+        Availability::Expired => false,
+        Availability::Available => age >= AVAILABLE_RECHECK_S,
+        Availability::Unknown => age >= UNKNOWN_RECHECK_S,
+    };
+    (r.status.into(), due)
+}
+
+fn set_remote(app: &AppHandle, match_id: u64, demo_url: Option<String>, status: Availability) {
+    let state = app.state::<AppState>();
+    let replay = RemoteReplay {
+        demo_url,
+        status,
+        checked_at: now_unix(),
+    };
+    state.remote.lock().unwrap().insert(match_id, replay);
+    save_remote(app);
+}
+
+/// Valve's URL for a replay: remembered, else from the salts endpoint.
+async fn demo_url(app: &AppHandle, match_id: u64) -> Option<String> {
+    let state = app.state::<AppState>();
+    let known = state
+        .remote
+        .lock()
+        .unwrap()
+        .get(&match_id)
+        .and_then(|r| r.demo_url.clone());
+    match known {
+        Some(url) => Some(url),
+        None => download::fetch_salts(match_id).await.ok()??.demo_url,
+    }
+}
+
+/// Look up the replay's URL and HEAD it. True when the status changed.
+async fn run_replay_job(app: &AppHandle, match_id: u64) -> bool {
+    let before = app.state::<AppState>().remote.lock().unwrap().get(&match_id).map(|r| r.status);
+    let url = demo_url(app, match_id).await;
+    let status = match &url {
+        Some(url) => download::availability(url).await,
+        None => Availability::Unknown,
+    };
+    set_remote(app, match_id, url, status);
+    before != Some(status)
+}
+
+/// Queue `new` jobs (skipping ones already queued or running) and start
+/// workers up to `HISTORY_WORKERS`.
+fn enqueue(app: &AppHandle, new: Vec<Job>) {
+    let state = app.state::<AppState>();
+    let spawn = {
+        let mut jobs = state.jobs.lock().unwrap();
+        for job in new {
+            if !jobs.running.contains(&job) && !jobs.pending.contains(&job) {
+                jobs.pending.push_back(job);
+            }
+        }
+        let n = jobs.pending.len().min(HISTORY_WORKERS.saturating_sub(jobs.workers));
+        jobs.workers += n;
+        n
+    };
+    for _ in 0..spawn {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move { work(app).await });
+    }
+}
+
+/// Run queued jobs until the queue is empty, announcing new data with
+/// `history-updated` (throttled; the last job of a batch always announces).
+async fn work(app: AppHandle) {
+    loop {
+        let job = {
+            let state = app.state::<AppState>();
+            let mut jobs = state.jobs.lock().unwrap();
+            let Some(job) = jobs.pending.pop_front() else {
+                jobs.workers -= 1;
+                return;
+            };
+            jobs.running.insert(job);
+            job
+        };
+        let changed = match job {
+            Job::Meta(id) => run_meta_job(&app, id).await,
+            Job::Replay(id) => run_replay_job(&app, id).await,
+        };
+        let announce = {
+            let state = app.state::<AppState>();
+            let mut jobs = state.jobs.lock().unwrap();
+            jobs.running.remove(&job);
+            jobs.dirty |= changed;
+            let idle = jobs.pending.is_empty() && jobs.running.is_empty();
+            let due = jobs.last_event.is_none_or(|t| t.elapsed() >= HISTORY_EVENT_EVERY);
+            let announce = jobs.dirty && (idle || due);
+            if announce {
+                jobs.dirty = false;
+                jobs.last_event = Some(Instant::now());
+            }
+            announce
+        };
+        if announce {
+            let _ = app.emit("history-updated", ());
+        }
+    }
+}
+
+/// `{match_id}.dem` files in the replay folders, by match id.
+fn local_replays(state: &AppState) -> HashMap<u64, String> {
+    locate::list_demos(&replay_dirs(state))
+        .into_iter()
+        .filter_map(|d| {
+            let id = d.path.file_stem()?.to_str()?.parse().ok()?;
+            Some((id, d.path.to_string_lossy().into_owned()))
+        })
+        .collect()
+}
+
+fn positive(badge: Option<i64>) -> Option<i64> {
+    badge.filter(|&b| b > 0)
+}
+
+/// One history row; queues what it still lacks in `jobs`.
+fn history_match(
+    app: &AppHandle,
+    account: u64,
+    e: &HistoryEntry,
+    local: &HashMap<u64, String>,
+    jobs: &mut Vec<Job>,
+) -> HistoryMatch {
+    let state = app.state::<AppState>();
+    let meta = known_meta(app, e.match_id);
+    if meta.is_none() && meta_due(&state, e.match_id) {
+        jobs.push(Job::Meta(e.match_id));
+    }
+    let local_path = local.get(&e.match_id).cloned();
+    let replay = if local_path.is_some() {
+        ReplayState::Local
+    } else {
+        let (replay, due) = remote_state(&state, e.match_id);
+        // Valve has deleted it by now: no lookup (old salts often lack the URL).
+        let gone = now_unix().saturating_sub(e.start_time) > REPLAY_KEPT_S;
+        if gone && !matches!(replay, ReplayState::Available) {
+            ReplayState::Expired
+        } else {
+            if due {
+                jobs.push(Job::Replay(e.match_id));
+            }
+            replay
+        }
+    };
+    HistoryMatch {
+        match_id: e.match_id,
+        start_time: e.start_time,
+        hero_id: e.hero_id,
+        won: e.won(),
+        kills: e.player_kills,
+        deaths: e.player_deaths,
+        assists: e.player_assists,
+        net_worth: e.net_worth,
+        duration_s: e.match_duration_s,
+        badge: positive(e.ranked_display_badge),
+        replay,
+        local_path,
+        checks: meta.and_then(|m| history::checks(&m, account)),
+    }
+}
+
+/// The newest matches with their checks and trends. Missing metadata and
+/// replay statuses are fetched in the background (`history-updated` tells
+/// when to ask again); this returns right away with what is known.
+#[tauri::command]
+async fn history(app: AppHandle, state: State<'_, AppState>, force: bool) -> CmdResult<History> {
+    let account = account_id(&state)?;
+    let list = history_list(&app, account, force).await?;
+    let newest = &list.entries[..list.entries.len().min(HISTORY_MATCHES)];
+    let local = local_replays(&state);
+    let mut jobs = Vec::new();
+    let matches: Vec<HistoryMatch> = newest
+        .iter()
+        .map(|e| history_match(&app, account, e, &local, &mut jobs))
+        .collect();
+    // Metadata first: it fills the checks, the slower part of the view.
+    jobs.sort_by_key(|j| matches!(j, Job::Replay(_)));
+    enqueue(&app, jobs);
+
+    let oldest_first: Vec<(u64, &MatchChecks)> = matches
+        .iter()
+        .rev()
+        .filter_map(|m| Some((m.match_id, m.checks.as_ref()?)))
+        .collect();
+    Ok(History {
+        account_id: account,
+        badge: list.entries.iter().find_map(|e| positive(e.ranked_display_badge)),
+        trends: history::trends(&oldest_first),
+        matches,
+    })
+}
+
+// ---------- Replay downloads ----------
+
+/// Frees the match in `downloading` however the download ends.
+struct DownloadSlot<'a>(&'a AppState, u64);
+
+impl Drop for DownloadSlot<'_> {
+    fn drop(&mut self) {
+        self.0.downloading.lock().unwrap().remove(&self.1);
+    }
+}
+
+/// Download a match's replay from Valve into the app's `replays` folder (which
+/// is scanned like the Steam ones) and return its path. Emits
+/// `download-progress` `{ match_id, p }` along the way.
+#[tauri::command]
+async fn download_replay(app: AppHandle, state: State<'_, AppState>, match_id: u64) -> CmdResult<String> {
+    if let Some(path) = local_replays(&state).remove(&match_id) {
+        return Ok(path);
+    }
+    let dir = state
+        .downloads_dir
+        .get()
+        .cloned()
+        .ok_or("pasta de downloads indisponível")?;
+    if !state.downloading.lock().unwrap().insert(match_id) {
+        return Err("Esse replay já está sendo baixado.".into());
+    }
+    let _slot = DownloadSlot(&state, match_id);
+    let url = demo_url(&app, match_id)
+        .await
+        .ok_or("A Valve não publicou o replay dessa partida.")?;
+
+    let dest = dir.join(format!("{match_id}.dem"));
+    let mut last: Option<Instant> = None;
+    let progress = |p: f32| {
+        if last.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {
+            last = Some(Instant::now());
+            let _ = app.emit("download-progress", DownloadProgress { match_id, p });
+        }
+    };
+    match download::download_demo(&url, &dest, None, progress).await {
+        Ok(_) => {
+            let _ = app.emit("download-progress", DownloadProgress { match_id, p: 1.0 });
+            set_remote(&app, match_id, Some(url), Availability::Available);
+            // The row is "local" now.
+            let _ = app.emit("history-updated", ());
+            Ok(dest.to_string_lossy().into_owned())
+        }
+        Err(e) => {
+            let status = download::availability(&url).await;
+            set_remote(&app, match_id, Some(url), status);
+            Err(e)
+        }
+    }
+}
+
+// ---------- Focus ----------
+
+fn focus_file(app: &AppHandle) -> CmdResult<PathBuf> {
+    config_file(app, "focus.json")
+}
+
+fn load_focus(app: &AppHandle) -> StoredFocus {
+    focus_file(app).ok().and_then(|f| read_json(&f)).unwrap_or_default()
+}
+
+fn save_focus(app: &AppHandle, stored: &StoredFocus) -> CmdResult<()> {
+    let json = serde_json::to_string_pretty(stored).map_err(|e| e.to_string())?;
+    fs::write(focus_file(app)?, json).map_err(|e| e.to_string())
+}
+
+/// Every match of the history, oldest first, with its checks when the
+/// metadata is already cached. `None` when the history is unavailable.
+async fn focus_matches(app: &AppHandle) -> Option<Vec<(u64, u64, Option<MatchChecks>)>> {
+    let account = account_id(&app.state::<AppState>()).ok()?;
+    let list = history_list(app, account, false).await.ok()?;
+    let rows = list.entries.iter().rev().map(|e| {
+        let checks = known_meta(app, e.match_id).and_then(|m| history::checks(&m, account));
+        (e.match_id, e.start_time, checks)
+    });
+    Some(rows.collect())
+}
+
+/// The focus and, with a metric, how each match since it was set went.
+/// Fixes the baseline on first use when it could not be computed at set time.
+async fn focus_state(app: &AppHandle) -> CmdResult<FocusState> {
+    let mut stored = load_focus(app);
+    let current = stored.focus.clone();
+    let Some((metric, set_at)) = current.as_ref().and_then(|f| Some((f.metric.clone()?, f.set_at))) else {
+        return Ok(FocusState { current, results: Vec::new() });
+    };
+    let Some(rows) = focus_matches(app).await else {
+        return Ok(FocusState { current, results: Vec::new() });
+    };
+    let matches: Vec<history::FocusMatch> = rows.iter().map(|(id, t, c)| (*id, *t, c.as_ref())).collect();
+    if stored.baseline.is_none() {
+        stored.baseline = history::focus_baseline(&matches, &metric, set_at);
+        if stored.baseline.is_some() {
+            save_focus(app, &stored)?;
+        }
+    }
+    let results = history::focus_results(&matches, &metric, set_at, stored.baseline);
+    Ok(FocusState { current, results })
+}
+
+#[tauri::command]
+async fn get_focus(app: AppHandle) -> CmdResult<FocusState> {
+    focus_state(&app).await
+}
+
+/// Set what to work on next; empty text and no metric clears it. With a
+/// metric (a trend key), later matches are compared to the 5 before now.
+#[tauri::command]
+async fn set_focus(app: AppHandle, focus: FocusInput) -> CmdResult<FocusState> {
+    let text = focus.text.trim().to_string();
+    let metric = focus.metric.filter(|m| !m.is_empty());
+    if let Some(m) = &metric
+        && !history::is_metric(m)
+    {
+        return Err(format!("métrica desconhecida: {m}"));
+    }
+    let stored = if text.is_empty() && metric.is_none() {
+        StoredFocus::default()
+    } else {
+        let set_at = now_unix();
+        let baseline = match (&metric, focus_matches(&app).await) {
+            (Some(m), Some(rows)) => {
+                let matches: Vec<history::FocusMatch> =
+                    rows.iter().map(|(id, t, c)| (*id, *t, c.as_ref())).collect();
+                history::focus_baseline(&matches, m, set_at)
+            }
+            _ => None,
+        };
+        StoredFocus {
+            focus: Some(Focus { text, metric, set_at }),
+            baseline,
+        }
+    };
+    save_focus(&app, &stored)?;
+    focus_state(&app).await
+}
+
 // ---------- Settings and API keys ----------
 
 #[tauri::command]
@@ -715,6 +1329,12 @@ fn main() {
             prune_match_cache(handle);
             *state.settings.lock().unwrap() = load_settings(handle);
             *state.summaries.lock().unwrap() = load_summaries(handle);
+            *state.remote.lock().unwrap() = load_remote(handle);
+            if let Ok(dir) = app.path().app_data_dir().map(|d| d.join("replays"))
+                && fs::create_dir_all(&dir).is_ok()
+            {
+                let _ = state.downloads_dir.set(dir);
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -724,6 +1344,10 @@ fn main() {
             get_catalog,
             item_stats,
             farm,
+            history,
+            download_replay,
+            get_focus,
+            set_focus,
             coach,
             prompt_preview,
             debug_autoload,
