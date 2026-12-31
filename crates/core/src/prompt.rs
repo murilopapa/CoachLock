@@ -4,6 +4,7 @@ use std::fmt::Write;
 
 use crate::analysis::{Report, Severity, fmt_time, side_of};
 use crate::assets::{Catalog, ItemStat};
+use crate::benchmark::Benchmark;
 use crate::farm::FarmReport;
 use crate::model::*;
 
@@ -44,6 +45,7 @@ pub struct Extras<'a> {
     pub catalog: Option<&'a Catalog>,
     pub item_stats: &'a [ItemStat],
     pub farm: Option<&'a FarmReport>,
+    pub benchmark: Option<&'a Benchmark>,
 }
 
 pub fn build(m: &Match, r: &Report, extras: Extras) -> String {
@@ -207,6 +209,9 @@ Uma morte com \"aliados caíram antes\" ou \"time já tinha caído\" não é and
     if let Some(f) = extras.farm {
         farm_section(&mut s, f);
     }
+    if let Some(b) = extras.benchmark {
+        benchmark_section(&mut s, b, &me.hero);
+    }
 
     let _ = writeln!(s, "\n# Alertas automáticos (heurísticas já calculadas)");
     let farm_findings = extras.farm.map_or(&[][..], |f| f.findings.as_slice());
@@ -262,6 +267,28 @@ fn farm_section(s: &mut String, f: &FarmReport) {
             s,
             "Aos 10:00: {} de {} troopers, {} neutros, {} denies",
             t.creep_kills, t.possible_creeps, t.neutral_kills, t.denies
+        );
+    }
+}
+
+fn benchmark_section(s: &mut String, b: &Benchmark, hero: &str) {
+    let _ = writeln!(s, "\n# Comparação com o rank (deadlock-api.com)");
+    let sample = b.matches_sampled.map_or_else(String::new, |n| format!(", ~{n} partidas"));
+    let _ = writeln!(
+        s,
+        "Referência: partidas públicas de {hero} no tier de {} nos últimos {} dias{sample}. \
+         Percentil: em quantas dessas partidas o jogador foi melhor (0-100, maior é melhor; \
+         em mortes já está invertido). Totais como abates e mortes crescem com a duração da partida.",
+        b.badge_label,
+        crate::benchmark::WINDOW_DAYS
+    );
+    let _ = writeln!(s, "(métrica | valor | mediana | p25-p75 | percentil)");
+    for x in &b.metrics {
+        let unit = if x.unit.is_empty() { String::new() } else { format!(" {}", x.unit) };
+        let _ = writeln!(
+            s,
+            "{} | {:.0}{unit} | {:.0} | {:.0}-{:.0} | {:.0}",
+            x.label, x.value, x.p50, x.p25, x.p75, x.percentile
         );
     }
 }

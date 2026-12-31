@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use coachlock_core::analysis::{self, Report};
 use coachlock_core::assets::{self, Catalog, ItemStat};
+use coachlock_core::benchmark::{self, BadgeInfo, Benchmark, Reference};
 use coachlock_core::farm::{self, FarmReport, MatchFarm};
 use coachlock_core::llm::{self, Provider};
 use coachlock_core::locate::{self, DemoFile};
@@ -27,6 +28,8 @@ const LEGACY_IDENTIFIER: &str = "dev.lockcoach.app";
 /// Hero/item data and win rates are refreshed once a day.
 const ASSET_TTL_S: u64 = 24 * 3600;
 const WIN_RATE_WINDOW_S: u64 = 30 * 24 * 3600;
+/// The current rank, used when the match itself has no badge, is refreshed this often.
+const RANK_TTL_S: u64 = 6 * 3600;
 
 type CmdResult<T> = Result<T, String>;
 
@@ -484,16 +487,86 @@ async fn farm(
     farm_report(&app, &m, &path, slot).await
 }
 
-/// The coaching prompt, with item data, win rates and farm when available.
+/// Badge of a player in a match. The match-time badge never changes, so it is
+/// kept for good; the current-rank fallback is refetched after `RANK_TTL_S`.
+async fn player_badge(app: &AppHandle, account: u64, match_id: Option<u64>) -> CmdResult<Option<BadgeInfo>> {
+    let file = cache_root(app)?.join(format!("badge-{account}-{}.json", match_id.unwrap_or(0)));
+    let disk = read_fresh::<BadgeInfo>(&file, RANK_TTL_S);
+    if let Some((b, fresh)) = &disk
+        && (*fresh || b.at_match)
+    {
+        return Ok(Some(b.clone()));
+    }
+    match benchmark::fetch_badge(account, match_id).await {
+        Ok(Some(b)) => {
+            if let Ok(json) = serde_json::to_vec(&b) {
+                let _ = fs::write(&file, json);
+            }
+            Ok(Some(b))
+        }
+        Ok(None) => Ok(None),
+        Err(e) => disk.map(|(b, _)| Some(b)).ok_or_else(|| e.to_string()),
+    }
+}
+
+/// Rank reference for a hero and rank tier, cached on disk for `ASSET_TTL_S`
+/// (the analytics queries are the costly part of the API budget).
+async fn rank_reference(app: &AppHandle, hero_id: i64, badge: i64) -> CmdResult<Option<Reference>> {
+    let file = cache_root(app)?.join(format!("bench-{hero_id}-{}-v1.json", badge / 10));
+    let disk = read_fresh::<Reference>(&file, ASSET_TTL_S);
+    if let Some((r, true)) = disk {
+        return Ok(Some(r));
+    }
+    match benchmark::fetch_reference(hero_id, badge, now_unix()).await {
+        Ok(Some(r)) => {
+            if let Ok(json) = serde_json::to_vec(&r) {
+                let _ = fs::write(&file, json);
+            }
+            Ok(Some(r))
+        }
+        Ok(None) => Ok(None),
+        Err(e) => disk.map(|(r, _)| Some(r)).ok_or_else(|| e.to_string()),
+    }
+}
+
+/// `Ok(None)` when the player has no rank or the API has no data for it.
+async fn rank_benchmark(app: &AppHandle, m: &Match, path: &Path, slot: i32) -> CmdResult<Option<Benchmark>> {
+    let me = m.player(slot).ok_or("jogador não encontrado na partida")?;
+    let Some(account) = benchmark::account_id(me.steam_id) else {
+        return Ok(None);
+    };
+    let Some(badge) = player_badge(app, account, match_id(m, path)).await? else {
+        return Ok(None);
+    };
+    let Some(reference) = rank_reference(app, me.hero_id, badge.badge).await? else {
+        return Ok(None);
+    };
+    Ok(benchmark::compare(m, slot, &badge, &reference))
+}
+
+#[tauri::command]
+async fn benchmark(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: PathBuf,
+    slot: i32,
+) -> CmdResult<Option<Benchmark>> {
+    let m = cached_match(&state, &path)?;
+    rank_benchmark(&app, &m, &path, slot).await
+}
+
+/// The coaching prompt, with item data, win rates, farm and the rank comparison when available.
 async fn coaching_prompt(app: &AppHandle, m: &Match, path: &Path, report: &Report) -> String {
     let catalog = catalog(app).await.ok();
     let hero_id = m.player(report.slot).map_or(0, |p| p.hero_id);
     let stats = hero_item_stats(app, hero_id).await.ok();
     let farm = farm_report(app, m, path, report.slot).await.ok().flatten();
+    let bench = rank_benchmark(app, m, path, report.slot).await.ok().flatten();
     let extras = prompt::Extras {
         catalog: catalog.as_deref(),
         item_stats: stats.as_deref().map_or(&[], Vec::as_slice),
         farm: farm.as_ref(),
+        benchmark: bench.as_ref(),
     };
     prompt::build(m, report, extras)
 }
@@ -724,6 +797,7 @@ fn main() {
             get_catalog,
             item_stats,
             farm,
+            benchmark,
             coach,
             prompt_preview,
             debug_autoload,
