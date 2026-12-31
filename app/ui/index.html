@@ -10,11 +10,11 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <svg viewBox="0 0 512 512" aria-hidden="true"><circle cx="256" cy="256" r="150" fill="none" stroke="currentColor" stroke-width="44"/><rect x="234" y="60" width="44" height="130" rx="22" fill="currentColor"/><rect x="234" y="322" width="44" height="130" rx="22" fill="var(--sapphire)"/></svg>
+      <svg viewBox="0 0 512 512" aria-hidden="true"><circle cx="256" cy="256" r="150" fill="none" stroke="currentColor" stroke-width="44"/><rect x="234" y="60" width="44" height="130" rx="22" fill="currentColor"/><rect x="234" y="322" width="44" height="130" rx="22" fill="var(--occult)"/></svg>
       <span>CoachLock</span>
     </div>
     <div class="topbar-right">
-      <span id="ai-chip" class="chip">IA: não configurada</span>
+      <button id="ai-chip" class="chip warn" type="button" title="Configurar o coach com IA">IA: não configurada</button>
       <button id="btn-settings" class="btn ghost">Configurações</button>
     </div>
   </header>
@@ -92,6 +92,8 @@
       </div>
     </form>
   </dialog>
+
+  <dialog id="wizard" class="dialog"></dialog>
 
   <dialog id="replay-dialog" class="dialog replay"></dialog>
 
