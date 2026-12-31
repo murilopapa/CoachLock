@@ -146,11 +146,12 @@ pub fn build(m: &Match, r: &Report, extras: Extras) -> String {
         );
     }
 
-    let _ = writeln!(s, "\n# Mortes do jogador (tempo | matador | assistências | aliados perto | inimigos perto | aliado mais próximo | local | tags | habilidades prontas ao morrer | usou nos 10s antes)");
+    let _ = writeln!(s, "\n# Mortes do jogador (tempo | matador | assistências | aliados perto | inimigos perto | aliado mais próximo | aliados vivos | aliados que caíram perto antes | vivo desde o respawn | tempo de vida cheia até morrer | local | tags | habilidades prontas ao morrer | usou nos 10s antes)
+Uma morte com \"aliados caíram antes\" ou \"time já tinha caído\" não é andar sozinho: o jogador ficou por último numa luta perdida. Uma morte rápida (burst) não dá tempo de reagir com habilidades.");
     for d in &r.deaths {
         let _ = writeln!(
             s,
-            "{} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
+            "{} | {} | {} | {} | {} | {} | {}/5 | {} | {:.0}s | {} | {} | {} | {} | {}",
             fmt_time(d.t),
             d.killer.as_deref().unwrap_or("não-herói (tropa/torre)"),
             if d.assisters.is_empty() { "-".into() } else { d.assisters.join(", ") },
@@ -158,6 +159,10 @@ pub fn build(m: &Match, r: &Report, extras: Extras) -> String {
             d.enemies_near,
             d.nearest_ally
                 .map_or_else(|| "nenhum vivo".into(), |x| format!("{:.0}m", x * 0.0254)),
+            d.allies_alive,
+            if d.ally_deaths_before.is_empty() { "-".into() } else { d.ally_deaths_before.join(", ") },
+            d.alive_for,
+            d.time_to_die.map_or_else(|| "mais de 30s ou sem dado".into(), |s| format!("{s:.1}s")),
             d.side.label(),
             d.tags.join(", "),
             if d.ready.is_empty() {

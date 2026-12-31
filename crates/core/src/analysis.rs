@@ -59,10 +59,26 @@ pub struct Death {
     pub ready: Vec<ReadyAbility>,
     /// Casts in the `REACTION_WINDOW_S` seconds before the death.
     pub used_before: Vec<String>,
+    /// Allies alive at the moment of the death (out of 5).
+    pub allies_alive: u32,
+    /// Allies who died nearby shortly before: "Hero (-8s)".
+    pub ally_deaths_before: Vec<String>,
+    /// Seconds alive since the last respawn (or since the match started).
+    pub alive_for: f32,
+    /// Seconds from the last time health was above 90% to the death; `None`
+    /// when health was not tracked.
+    pub time_to_die: Option<f32>,
 }
 
 /// Window before a death in which casts count as a reaction.
 pub const REACTION_WINDOW_S: f32 = 10.0;
+/// Allied deaths this recent and this close mean the fight was already lost.
+const LOST_FIGHT_S: f32 = 20.0;
+const LOST_FIGHT_RADIUS: f32 = 3000.0;
+/// Dying this soon after respawning counts as running back in too early.
+const QUICK_DEATH_AFTER_RESPAWN_S: f32 = 40.0;
+/// Below this, the death was a burst: no time to react.
+const BURST_S: f32 = 1.5;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AbilityUse {
@@ -259,32 +275,73 @@ fn deaths_of(m: &Match, me: &Player) -> Vec<Death> {
         .enumerate()
         .map(|(i, k)| {
             let side = side_of(m, me.team, k.pos);
-            let mut tags = Vec::new();
-            if k.allies_near == 0 && k.enemies_near >= 1 {
-                tags.push("sozinho");
-            }
-            if k.enemies_near >= k.allies_near + 2 {
-                tags.push("em desvantagem numérica");
-            }
-            if k.nearest_ally.is_some_and(|d| d > 5000.0) {
-                tags.push("longe do time");
-            }
-            if side == Side::Enemy {
-                tags.push("no lado inimigo");
-            }
-            if i > 0 && k.t - mine[i - 1].t < 120.0 {
-                tags.push("morte logo após respawn");
-            }
+            let allies: Vec<&Player> =
+                m.players.iter().filter(|p| p.team == me.team && p.slot != me.slot).collect();
+            let allies_alive = allies.iter().filter(|p| alive_at(p, k.t)).count() as u32;
+            let ally_deaths_before: Vec<String> = m
+                .kills
+                .iter()
+                .filter(|a| a.t < k.t && k.t - a.t <= LOST_FIGHT_S)
+                .filter(|a| allies.iter().any(|p| p.slot == a.victim))
+                .filter(|a| dist2(a.pos, k.pos) <= LOST_FIGHT_RADIUS)
+                .map(|a| format!("{} (-{:.0}s)", hero_of(m, a.victim), k.t - a.t))
+                .collect();
+            let prev_death = i.checked_sub(1).map(|j| mine[j].t);
+            // Respawn: the first track point after the gap that follows the previous death
+            // (the track can run a second or two past the kill).
+            let respawn = prev_death.map_or(0.0, |prev| {
+                me.track
+                    .windows(2)
+                    .find(|w| w[1].t > prev && w[1].t - w[0].t > 4.0)
+                    .map_or(prev, |w| w[1].t)
+            });
+            let alive_for = k.t - respawn;
+            let time_to_die = time_to_die(me, k.t);
+            let burst = time_to_die.is_some_and(|s| s < BURST_S);
+            // Abilities never cast all match are passives (or unused): not a missed reaction.
+            let ready: Vec<ReadyAbility> = k
+                .victim_ready
+                .iter()
+                .filter(|r| me.casts.iter().any(|c| c.ability_id == r.id))
+                .cloned()
+                .collect();
             let used_before = count_names(
                 me.casts
                     .iter()
                     .filter(|c| c.t <= k.t && k.t - c.t <= REACTION_WINDOW_S)
                     .map(|c| c.ability.as_str()),
             );
+
+            let lost_fight = !ally_deaths_before.is_empty();
+            let team_down = allies_alive <= 2;
+            let mut tags = Vec::new();
+            if lost_fight {
+                tags.push("aliados caíram antes");
+            } else if team_down {
+                tags.push("time já tinha caído");
+            } else if k.allies_near == 0 && k.enemies_near >= 1 {
+                tags.push("sozinho");
+            }
+            if k.enemies_near >= k.allies_near + 2 {
+                tags.push("em desvantagem numérica");
+            }
+            if !lost_fight && !team_down && k.nearest_ally.is_some_and(|d| d > 5000.0) {
+                tags.push("longe do time");
+            }
+            // Pushing the enemy base with the team is not a positioning mistake.
+            if side == Side::Enemy && k.allies_near < 2 {
+                tags.push("no lado inimigo");
+            }
+            if prev_death.is_some() && alive_for < QUICK_DEATH_AFTER_RESPAWN_S {
+                tags.push("morte logo após respawn");
+            }
+            if burst {
+                tags.push("morte rápida (burst)");
+            }
             if k.victim_ult_ready == Some(true) {
                 tags.push("ult pronta");
             }
-            if used_before.is_empty() && k.victim_ready.len() >= 2 {
+            if used_before.is_empty() && ready.len() >= 2 && !burst {
                 tags.push("não usou habilidades");
             }
             Death {
@@ -298,12 +355,38 @@ fn deaths_of(m: &Match, me: &Player) -> Vec<Death> {
                 tags,
                 pos: k.pos,
                 ult_ready: k.victim_ult_ready,
-                ready: k.victim_ready.clone(),
+                ready,
                 used_before,
+                allies_alive,
+                ally_deaths_before,
+                alive_for,
+                time_to_die,
             }
         })
         .collect()
 }
+
+/// Whether the player has a position within a second of `t` (tracks skip dead time).
+fn alive_at(p: &Player, t: f32) -> bool {
+    p.track.iter().any(|tp| (tp.t - t).abs() <= TRACK_EVERY_S)
+}
+
+/// Seconds from the last time the player was above 90% health to `t`, looking
+/// back at most 30 s. `None` when health was not tracked or never that high.
+fn time_to_die(p: &Player, t: f32) -> Option<f32> {
+    let hp_max = p.track.iter().rev().find(|tp| tp.t <= t)?.hp_max;
+    if hp_max <= 0 {
+        return None;
+    }
+    let healthy = |hp: i32| hp as f32 >= hp_max as f32 * 0.9;
+    let last = if p.motion.is_empty() {
+        p.track.iter().rev().filter(|tp| tp.t <= t && t - tp.t <= 30.0).find(|tp| healthy(tp.hp)).map(|tp| tp.t)
+    } else {
+        p.motion.iter().rev().filter(|s| s.0 <= t && t - s.0 <= 30.0).find(|s| healthy(s.3)).map(|s| s.0)
+    };
+    last.map(|from| t - from)
+}
+
 
 fn death_findings(deaths: &[Death], c: &Compare, out: &mut Vec<Finding>) {
     let alone: Vec<&Death> = deaths.iter().filter(|d| d.tags.contains(&"sozinho")).collect();
@@ -323,17 +406,36 @@ fn death_findings(deaths: &[Death], c: &Compare, out: &mut Vec<Finding>) {
         });
     }
 
-    let enemy_side: Vec<&Death> = deaths.iter().filter(|d| d.side == Side::Enemy).collect();
+    // Deaths while pushing with the team are left out (the tag needs fewer than 2 allies near).
+    let enemy_side: Vec<&Death> = deaths.iter().filter(|d| d.tags.contains(&"no lado inimigo")).collect();
     if enemy_side.len() >= 3 {
         out.push(Finding {
             severity: Severity::Medium,
             category: "posicionamento",
-            title: format!("{} mortes no lado inimigo do mapa", enemy_side.len()),
-            detail: "Boa parte das suas mortes foi em território inimigo. Avance quando a sua \
-                     lane estiver empurrada e o time estiver junto, ou quando os inimigos \
-                     estiverem aparecendo em outro lugar."
+            title: format!("{} mortes no lado inimigo sem o time junto", enemy_side.len()),
+            detail: "Você morreu em território inimigo com menos de 2 aliados por perto. Avance \
+                     quando a sua lane estiver empurrada e o time estiver junto, ou quando os \
+                     inimigos estiverem aparecendo em outro lugar."
                 .into(),
             at: enemy_side.first().map(|d| d.t),
+        });
+    }
+
+    let stayed: Vec<&Death> = deaths
+        .iter()
+        .filter(|d| d.tags.contains(&"aliados caíram antes") || d.tags.contains(&"time já tinha caído"))
+        .collect();
+    if stayed.len() >= 2 {
+        let times: Vec<String> = stayed.iter().map(|d| fmt_time(d.t)).collect();
+        out.push(Finding {
+            severity: Severity::Low,
+            category: "decisão",
+            title: format!("{} mortes depois que a luta já estava perdida", stayed.len()),
+            detail: format!(
+                "Em {} os aliados já tinham caído perto de você (ou o time quase todo estava \n                 morto). Não foi andar sozinho: foi ficar por último. Quando dois aliados caem, \n                 recue pra perto da torre e espere o time renascer.",
+                times.join(", ")
+            ),
+            at: stayed.first().map(|d| d.t),
         });
     }
 
@@ -345,8 +447,8 @@ fn death_findings(deaths: &[Death], c: &Compare, out: &mut Vec<Finding>) {
         out.push(Finding {
             severity: Severity::Medium,
             category: "decisão",
-            title: format!("{} mortes menos de 2 min depois da anterior", chained.len()),
-            detail: "Depois de morrer, você voltou e morreu de novo rápido. Depois do respawn, \
+            title: format!("{} mortes logo depois de renascer", chained.len()),
+            detail: "Você morreu menos de 40s depois de renascer. Depois do respawn, \
                      junte-se ao time ou farme numa área segura até a luta seguinte."
                 .into(),
             at: chained.first().map(|d| d.t),

@@ -697,15 +697,15 @@ function deathsTable(deaths) {
     const p = heroByName(name);
     return p ? `<span class="who">${heroIcon(p.hero_id, "hero-ic xs")}${esc(name)}</span>` : esc(name);
   };
-  return `<div class="table-wrap"><table><thead><tr><th>#</th><th>Tempo</th><th>Matador</th><th>Assist.</th><th class="num">Aliados</th><th class="num">Inimigos</th><th>Local</th><th>Prontas ao morrer</th><th>Usou nos 10s antes</th><th>Sinais</th></tr></thead><tbody>
+  return `<div class="table-wrap"><table><thead><tr><th>#</th><th>Tempo</th><th>Sinais</th><th>Matador</th><th>Assist.</th><th class="num">Aliados</th><th class="num">Inimigos</th><th>Contexto</th><th>Local</th><th>Prontas ao morrer</th><th>Usou nos 10s antes</th></tr></thead><tbody>
     ${deaths
       .map(
-        (d, i) => `<tr><td>${i + 1}</td><td>${playLink(d.t, `Morte ${i + 1}`)}</td><td>${d.killer ? who(d.killer) : "tropa/torre"}</td>
+        (d, i) => `<tr><td>${i + 1}</td><td>${playLink(d.t, `Morte ${i + 1}`)}</td><td class="tags">${d.tags.map((t) => `<span class="pill">${esc(t)}</span>`).join("") || `<span class="muted">—</span>`}</td><td>${d.killer ? who(d.killer) : "tropa/torre"}</td>
         <td>${d.assisters.map(who).join("<br>") || "—"}</td><td class="num">${d.allies_near}</td><td class="num">${d.enemies_near}</td>
+        <td class="ctx">${d.allies_alive}/5 vivos${d.ally_deaths_before.length ? `<br><span class="muted">caíram antes: ${esc(d.ally_deaths_before.join(", "))}</span>` : ""}<br><span class="muted">vivo há ${fmtTime(d.alive_for)}${d.time_to_die != null ? ` · morreu em ${d.time_to_die.toFixed(1)}s` : ""}</span></td>
         <td>${{ own: "lado aliado", middle: "meio", enemy: "lado inimigo" }[d.side]}</td>
         <td>${d.ready.map(abilityChip).join("") || `<span class="muted">nenhuma</span>`}</td>
-        <td>${d.used_before.length ? esc(d.used_before.join(", ")) : `<span class="muted">nada</span>`}</td>
-        <td>${d.tags.map((t) => `<span class="pill">${esc(t)}</span>`).join("")}</td></tr>`
+        <td>${d.used_before.length ? esc(d.used_before.join(", ")) : `<span class="muted">nada</span>`}</td></tr>`
       )
       .join("")}</tbody></table></div>`;
 }

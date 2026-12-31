@@ -319,3 +319,5 @@ td.tier.spirit { color: var(--spirit); }
 .rp-map-tools .btn { background: rgba(20, 17, 14, .8); backdrop-filter: blur(4px); min-width: 30px; }
 .rp-hint { margin: 6px 0 0; }
 .rp-hero { transition: none; }
+.ctx { font-size: 12px; white-space: nowrap; }
+td.tags { min-width: 150px; }
