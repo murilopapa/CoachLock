@@ -511,7 +511,7 @@ function findingsHtml(findings, empty) {
     .map(
       (f) => `<li class="finding moment ${f.severity}">
         <div class="ft">${f.severity === "good" ? "" : `<span class="sev ${f.severity}">${SEV_LABEL[f.severity]}</span>`}${esc(f.title)}${f.at != null ? ` ${playLink(f.at, f.title)}` : ""}</div>
-        <div class="fd moment-body">${esc(f.detail)}</div></li>`
+        <div class="fd moment-body">${inline(f.detail)}</div></li>`
     )
     .join("")}</ul>`;
 }
